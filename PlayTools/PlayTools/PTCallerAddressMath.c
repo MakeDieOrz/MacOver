@@ -45,6 +45,41 @@ bool pt_is_in_internal_scope(void) {
     return s_tls_playtools_internal_depth > 0;
 }
 
+static _Atomic int32_t s_pt_host_apple_gpu_family = 0;
+
+int32_t pt_infer_host_apple_gpu_family(void) {
+    int32_t cached = atomic_load_explicit(&s_pt_host_apple_gpu_family, memory_order_acquire);
+    if (cached != 0) {
+        return cached;
+    }
+
+    char brand[128] = {0};
+    size_t len = sizeof(brand) - 1U;
+    pt_enter_internal_scope();
+    int rc = sysctlbyname("machdep.cpu.brand_string", brand, &len, NULL, 0);
+    pt_leave_internal_scope();
+
+    int32_t fam = 1007;
+    if (rc == 0 && brand[0] != '\0') {
+        if (strcasestr(brand, "Apple M5") != NULL) {
+            fam = 1010;
+        } else if (strcasestr(brand, "Apple M3") != NULL || strcasestr(brand, "Apple M4") != NULL) {
+            fam = 1009;
+        } else if (strcasestr(brand, "Apple M2") != NULL) {
+            fam = 1008;
+        } else if (strcasestr(brand, "Apple M1") != NULL) {
+            fam = 1007;
+        }
+    }
+
+    int32_t expected = 0;
+    if (!atomic_compare_exchange_strong_explicit(&s_pt_host_apple_gpu_family, &expected, fam, memory_order_release,
+                                                 memory_order_acquire)) {
+        return expected;
+    }
+    return fam;
+}
+
 static bool pt_path_has_dotdot(const char *fname) {
     if (fname == NULL) {
         return false;
@@ -181,14 +216,26 @@ static bool pt_rel_has_sensitive_runtime_component(const char *rel) {
         unsigned char c = raw | 0x20U;
         switch (c) {
         case 'p':
-            if (strncasecmp(p, "PlayTools.framework", 19) == 0 || strncasecmp(p, "PlayTools.dylib", 15) == 0 ||
-                strncasecmp(p, "Playtools.strings", 17) == 0 || strncasecmp(p, "pm_keymapping_state", 19) == 0 ||
+            if (strncasecmp(p, "PlayTools-", 10) == 0 || strncasecmp(p, "PlayTools.framework", 19) == 0 ||
+                strncasecmp(p, "PlayTools.dylib", 15) == 0 || strncasecmp(p, "Playtools.strings", 17) == 0 ||
+                strncasecmp(p, "pm_keymapping_state", 19) == 0 ||
                 strncasecmp(p, "PTCompatUbiquitousKVS.plist", 27) == 0) {
                 return true;
             }
             break;
+        case 'c':
+            if (strncasecmp(p, "CoverUseBridge", 14) == 0) {
+                return true;
+            }
+            break;
+        case 'd':
+            if (strncasecmp(p, "discord-ipc-", 12) == 0) {
+                return true;
+            }
+            break;
         case 'a':
-            if (strncasecmp(p, "app.makedie.MacOver", 19) == 0 || strncasecmp(p, "AKInterface.bundle", 18) == 0) {
+            if (strncasecmp(p, "app.makedie.MacOver", 19) == 0 || strncasecmp(p, "app.makedie.PlayTools", 21) == 0 ||
+                strncasecmp(p, "AKInterface.bundle", 18) == 0) {
                 return true;
             }
             break;

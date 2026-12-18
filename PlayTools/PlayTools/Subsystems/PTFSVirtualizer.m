@@ -414,12 +414,20 @@ static inline BOOL pt_rel_subpath_has_hidden_plugin_component(const char *rel) {
         unsigned char uc = (unsigned char)tolower((unsigned char)*q);
         switch (uc) {
             case 'p':
+                if (strncasecmp(q, "playtools-", 10) == 0) {
+                    return YES;
+                }
                 if (strncasecmp(q, "play", 4) == 0) {
                     if (pt_match_path_component_token(rel, q, "PlayTools.framework", 19, NO) ||
                         pt_match_path_component_token(rel, q, "PlayTools.dylib", 15, NO) ||
                         pt_match_path_component_token(rel, q, "Playtools.strings", 17, NO)) {
                         return YES;
                     }
+                }
+                break;
+            case 'c':
+                if (strncasecmp(q, "coverusebridge", 14) == 0) {
+                    return YES;
                 }
                 break;
             case 'i':
@@ -478,33 +486,9 @@ static inline BOOL pt_rel_data_subpath_is_macos_artifact(const char *rel) {
     return NO;
 }
 
-static BOOL pt_rel_data_subpath_is_host_user_symlink(const char *rel) {
-    if (!pt_is_bypass_enabled() || rel == NULL || rel[0] != '/' || s_real_data_container_len == 0) {
-        return NO;
-    }
-    const char *s = rel + 1;
-    static const struct {
-        const char *name;
-        size_t len;
-    } kSymlinkNames[] = {
-        PT_STR_ENTRY("Downloads"),
-        PT_STR_ENTRY("Movies"),
-        PT_STR_ENTRY("Music"),
-        PT_STR_ENTRY("Pictures")
-    };
-    const char *matched_name = NULL;
-    for (size_t i = 0; i < sizeof(kSymlinkNames) / sizeof(kSymlinkNames[0]); i++) {
-        size_t len = kSymlinkNames[i].len;
-        if (strncasecmp(s, kSymlinkNames[i].name, len) == 0 &&
-            (s[len] == '\0' || s[len] == '/')) {
-            matched_name = kSymlinkNames[i].name;
-            break;
-        }
-    }
-    if (matched_name == NULL) {
-        return NO;
-    }
+static _Atomic int s_host_user_symlink_mask = -1;
 
+static BOOL pt_compute_host_user_symlink_bit(const char *matched_name) {
     char link_path[PATH_MAX];
     int ln = snprintf(link_path, sizeof(link_path), "%s/%s", s_real_data_container_dir, matched_name);
     if (ln <= 0 || (size_t)ln >= sizeof(link_path)) {
@@ -556,6 +540,54 @@ static BOOL pt_rel_data_subpath_is_host_user_symlink(const char *rel) {
         }
     }
     return NO;
+}
+
+static BOOL pt_rel_data_subpath_is_host_user_symlink(const char *rel) {
+    if (!pt_is_bypass_enabled() || rel == NULL || rel[0] != '/' || s_real_data_container_len == 0) {
+        return NO;
+    }
+    const char *s = rel + 1;
+    static const struct {
+        const char *name;
+        size_t len;
+    } kSymlinkNames[] = {
+        PT_STR_ENTRY("Downloads"),
+        PT_STR_ENTRY("Movies"),
+        PT_STR_ENTRY("Music"),
+        PT_STR_ENTRY("Pictures")
+    };
+    int matched_idx = -1;
+    for (size_t i = 0; i < sizeof(kSymlinkNames) / sizeof(kSymlinkNames[0]); i++) {
+        size_t len = kSymlinkNames[i].len;
+        if (strncasecmp(s, kSymlinkNames[i].name, len) == 0 &&
+            (s[len] == '\0' || s[len] == '/')) {
+            matched_idx = (int)i;
+            break;
+        }
+    }
+    if (matched_idx < 0) {
+        return NO;
+    }
+
+    int mask = atomic_load_explicit(&s_host_user_symlink_mask, memory_order_acquire);
+    if (mask < 0) {
+        int computed = 0;
+        pt_enter_internal_scope();
+        for (size_t i = 0; i < sizeof(kSymlinkNames) / sizeof(kSymlinkNames[0]); i++) {
+            if (pt_compute_host_user_symlink_bit(kSymlinkNames[i].name)) {
+                computed |= (1 << (int)i);
+            }
+        }
+        pt_leave_internal_scope();
+        int expected = -1;
+        if (!atomic_compare_exchange_strong_explicit(
+                &s_host_user_symlink_mask, &expected, computed, memory_order_release, memory_order_acquire)) {
+            mask = expected;
+        } else {
+            mask = computed;
+        }
+    }
+    return ((mask & (1 << matched_idx)) != 0) ? YES : NO;
 }
 
 static inline BOOL pt_caller_is_app_cached(const void *caller, int *inout_is_sys_caller) {
@@ -870,6 +902,7 @@ __attribute__((visibility("hidden"))) BOOL pt_is_hidden_normalized_path_cached_c
             PT_HR_DIR(   "/Library/DriverExtensions",                                1),
             PT_HR_DIR(   "/Library/KernelCollections",                               1),
             PT_HR_DIR(   "/Library/Receipts",                                        1),
+    PT_HR_DIR(   "/Library/Fonts",                                           1),
             PT_HR_DIR(   "/Library/User Pictures",                                   1),
             PT_HR_DIR(   "/Library/User Template",                                   1),
             PT_HR_DIR(   "/Library/Sandbox",                                         1),
@@ -887,6 +920,7 @@ __attribute__((visibility("hidden"))) BOOL pt_is_hidden_normalized_path_cached_c
             PT_HR_DIR(  "/System/x86Support",                                     1),
             PT_HR_DIR(  "/System/Developer",                                      1),
             PT_HR_DIR(  "/System/Library/Extensions",                             1),
+    PT_HR_DIR(  "/System/Library/Fonts/Supplemental",                     1),
             PT_HR_DIR(  "/System/Library/CoreServices/Finder.app",                1),
             PT_HR_DIR(  "/System/Library/CoreServices/Dock.app",                  1),
             PT_HR_DIR(  "/System/Library/CoreServices/SystemUIServer.app",        1),
@@ -1091,39 +1125,41 @@ __attribute__((visibility("hidden"))) char s_virtual_tmpdir[PATH_MAX];
 static pthread_once_t s_bundle_path_once = PTHREAD_ONCE_INIT;
 __attribute__((visibility("hidden"))) os_unfair_lock s_container_map_lock = OS_UNFAIR_LOCK_INIT;
 __attribute__((visibility("hidden"))) char s_real_group_containers_root[PATH_MAX];
-__attribute__((visibility("hidden"))) size_t s_real_group_containers_root_len = 0;
+__attribute__((visibility("hidden"))) _Atomic size_t s_real_group_containers_root_len = 0;
 __attribute__((visibility("hidden"))) _Atomic bool s_group_map_nonempty = false;
 
 
 __attribute__((visibility("hidden"))) os_unfair_lock s_group_map_lock = OS_UNFAIR_LOCK_INIT;
 __attribute__((visibility("hidden"))) pt_group_container_entry_t s_group_map[PT_MAX_GROUP_CONTAINERS];
 __attribute__((visibility("hidden"))) size_t s_group_map_count = 0;
-__attribute__((visibility("hidden"))) BOOL s_group_root_scanned = NO;
+__attribute__((visibility("hidden"))) _Atomic bool s_group_root_scanned = false;
 
 static const char *pt_match_group_container_subpath(const char *norm) {
     if (norm == NULL || norm[0] != '/') {
         return NULL;
     }
-    if (s_real_group_containers_root_len > 0 &&
-        pt_match_prefix_modulo_private(norm, s_real_group_containers_root, s_real_group_containers_root_len) != NULL) {
-        if (!atomic_load_explicit(&s_group_map_nonempty, memory_order_acquire)) {
+    if (!atomic_load_explicit(&s_group_map_nonempty, memory_order_acquire)) {
+        return NULL;
+    }
+    if (pt_other_threads_may_be_suspended()) {
+        if (!os_unfair_lock_trylock(&s_group_map_lock)) {
             return NULL;
         }
+    } else {
         os_unfair_lock_lock(&s_group_map_lock);
-        const char *matched_rel = NULL;
-        for (size_t i = 0; i < s_group_map_count; i++) {
-            if (s_group_map[i].real_len > 0) {
-                const char *rel = pt_match_prefix_modulo_private(norm, s_group_map[i].real_dir, s_group_map[i].real_len);
-                if (rel != NULL) {
-                    matched_rel = rel;
-                    break;
-                }
+    }
+    const char *matched_rel = NULL;
+    for (size_t i = 0; i < s_group_map_count; i++) {
+        if (s_group_map[i].real_len > 0) {
+            const char *rel = pt_match_prefix_modulo_private(norm, s_group_map[i].real_dir, s_group_map[i].real_len);
+            if (rel != NULL) {
+                matched_rel = rel;
+                break;
             }
         }
-        os_unfair_lock_unlock(&s_group_map_lock);
-        return matched_rel;
     }
-    return NULL;
+    os_unfair_lock_unlock(&s_group_map_lock);
+    return matched_rel;
 }
 
 
@@ -2233,7 +2269,7 @@ static ssize_t pt_fs_finalize_fsgetpath_buf(char *buf, size_t bufsize, ssize_t r
     }
     char vout[PATH_MAX];
     const char *virt = pt_virtualize_path_for_app(buf, vout, sizeof(vout), YES);
-    if (virt != buf) {
+    if (virt != NULL && virt != buf) {
         size_t n = strlcpy(buf, virt, bufsize);
         if (n >= bufsize) {
             errno = ENAMETOOLONG;

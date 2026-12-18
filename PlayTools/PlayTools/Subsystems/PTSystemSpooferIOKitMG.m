@@ -24,10 +24,14 @@ static uint32_t pt_mg_chip_id(const pt_device_profile_t *profile) {
     return 0x8103U;
 }
 
+#define PT_BATTERY_MIN_PCT 22
+#define PT_BATTERY_MAX_PCT 91
+#define PT_BATTERY_CACHE_SLOTS (PT_BATTERY_MAX_PCT - PT_BATTERY_MIN_PCT + 1)
+
 static int32_t pt_get_clamped_battery_percent(void) {
     int32_t cap = (int32_t)lroundf(pt_get_shared_spoofed_battery_level() * 100.0f);
-    if (cap < 68) cap = 68;
-    if (cap > 87) cap = 87;
+    if (cap < PT_BATTERY_MIN_PCT) cap = PT_BATTERY_MIN_PCT;
+    if (cap > PT_BATTERY_MAX_PCT) cap = PT_BATTERY_MAX_PCT;
     return cap;
 }
 
@@ -58,7 +62,9 @@ PT_DEF_IOREG_KEYSET(
     @"AppleRawAdapterDetails", @"AdapterDetails",
     @"Supported Features", @"SystemPowerProfileOverrideDict",
     @"fmm-computer-name", @"SystemAudioVolume", @"StartupMute",
-    @"backlight-nits", @"prev-lang:kbd", @"auto-boot"
+    @"backlight-nits", @"prev-lang:kbd", @"auto-boot",
+    @"IOGLBundleName", @"AGCInfo",
+    @"IOConsoleUsers", @"IOConsoleLocked", @"IOKitDiagnostics", @"IOKitBuildVersion"
 )
 
 PT_DEF_IOREG_KEYSET(
@@ -67,7 +73,10 @@ PT_DEF_IOREG_KEYSET(
     @"model", @"target-type", @"target-sub-type", @"compatible", @"chip-id",
     @"model-number", @"regulatory-model-number", @"region-info", @"platform-name",
     @"product-name", @"product-description", @"product-soc-name", @"manufacturer",
+    @"OS Build Version",
     @"gpu-core-count", @"metal-plugin-name", @"MetalPluginName", @"MetalPluginClassName",
+    @"IONameMatched", @"IONameMatch", @"IOPersonalityPublisher", @"CFBundleIdentifierKernel",
+    @"MetalStatisticsName", @"GPUConfigurationVariable",
     @"name", @"IOClass", @"CFBundleIdentifier"
 )
 
@@ -90,6 +99,15 @@ PT_DEF_IOREG_KEYSET(
     @"PowerTelemetryData", @"ChargerData", @"ChargerConfiguration",
     @"BestAdapterIndex", @"FedDetails", @"ManufacturerData",
     @"PermanentFailureStatus", @"BatteryData"
+)
+
+PT_DEF_IOREG_KEYSET(
+    pt_spoofed_battery_ioreg_keys_list,
+    pt_is_spoofed_battery_ioreg_key,
+    @"CurrentCapacity", @"MaxCapacity", @"ExternalConnected",
+    @"ExternalChargeCapable", @"IsCharging", @"FullyCharged",
+    @"BatteryInstalled", @"TimeRemaining", @"AvgTimeToEmpty",
+    @"InstantTimeToEmpty", @"AvgTimeToFull"
 )
 
 static CFTypeRef pt_create_sanitized_ioreg_cfvalue_if_changed(CFTypeRef val, CFStringRef key, CFAllocatorRef allocator, int depth) CF_RETURNS_RETAINED;
@@ -127,10 +145,61 @@ static BOOL pt_cstr_contains_macos_token(const char *s) {
     return NO;
 }
 
+typedef NS_OPTIONS(uint32_t, pt_ioreg_node_scope_t) {
+    PT_IOREG_SCOPE_NONE      = 0,
+    PT_IOREG_SCOPE_PLATFORM  = 1u << 0,
+    PT_IOREG_SCOPE_SOC_ARMIO = 1u << 1,
+    PT_IOREG_SCOPE_GPU_AGX   = 1u << 2,
+    PT_IOREG_SCOPE_BATTERY   = 1u << 3,
+};
+
+static pt_ioreg_node_scope_t pt_classify_ioreg_entry(io_registry_entry_t entry, BOOL is_search) {
+    if (entry == MACH_PORT_NULL) {
+        return PT_IOREG_SCOPE_NONE;
+    }
+    pt_ioreg_node_scope_t scope = PT_IOREG_SCOPE_NONE;
+    io_name_t cls = {0};
+    io_name_t name = {0};
+    (void)IOObjectGetClass(entry, cls);
+    (void)IORegistryEntryGetName(entry, name);
+
+    if (IOObjectConformsTo(entry, "IOPMPowerSource") ||
+        IOObjectConformsTo(entry, "AppleSmartBattery")) {
+        scope |= PT_IOREG_SCOPE_BATTERY;
+    }
+    if (IOObjectConformsTo(entry, "IOAccelerator") ||
+        IOObjectConformsTo(entry, "IOGPU") ||
+        strncmp(cls, "AGX", 3) == 0 ||
+        strncmp(name, "sgx", 3) == 0 ||
+        strncmp(name, "gpu", 3) == 0) {
+        scope |= PT_IOREG_SCOPE_GPU_AGX;
+    }
+    if (IOObjectConformsTo(entry, "IOPlatformExpertDevice") ||
+        IOObjectConformsTo(entry, "IOPlatformExpert") ||
+        strcmp(cls, "IORegistryEntry") == 0 ||
+        strcmp(name, "Root") == 0 ||
+        strcmp(name, "device-tree") == 0 ||
+        strcmp(name, "product") == 0 ||
+        strcmp(name, "chosen") == 0 ||
+        strcmp(name, "defaults") == 0) {
+        scope |= PT_IOREG_SCOPE_PLATFORM;
+    }
+    if (strcmp(name, "arm-io") == 0 ||
+        strcmp(name, "pmgr") == 0 ||
+        strcmp(name, "chosen") == 0 ||
+        strncmp(name, "soc", 3) == 0 ||
+        strncmp(cls, "AppleARMIO", 10) == 0 ||
+        (scope & PT_IOREG_SCOPE_PLATFORM) != 0) {
+        scope |= PT_IOREG_SCOPE_SOC_ARMIO;
+    }
+    if (is_search && (scope & PT_IOREG_SCOPE_PLATFORM) != 0) {
+        scope |= PT_IOREG_SCOPE_SOC_ARMIO | PT_IOREG_SCOPE_GPU_AGX;
+    }
+    return scope;
+}
+
 static BOOL pt_is_smart_battery_entry(io_registry_entry_t entry) {
-    return (entry != MACH_PORT_NULL &&
-            (IOObjectConformsTo(entry, "IOPMPowerSource") ||
-             IOObjectConformsTo(entry, "AppleSmartBattery")));
+    return (pt_classify_ioreg_entry(entry, NO) & PT_IOREG_SCOPE_BATTERY) != 0;
 }
 
 static CFTypeRef pt_spoof_smart_battery_property(CFStringRef key, CFAllocatorRef allocator) CF_RETURNS_RETAINED {
@@ -157,7 +226,7 @@ static CFTypeRef pt_spoof_smart_battery_property(CFStringRef key, CFAllocatorRef
     if (CFEqual(key, CFSTR("TimeRemaining")) ||
         CFEqual(key, CFSTR("AvgTimeToEmpty")) ||
         CFEqual(key, CFSTR("InstantTimeToEmpty"))) {
-        int32_t mins = 300;
+        int32_t mins = pt_get_clamped_battery_percent() * 4;
         return CFNumberCreate(allocator, kCFNumberSInt32Type, &mins);
     }
     if (CFEqual(key, CFSTR("AvgTimeToFull"))) {
@@ -231,83 +300,163 @@ static void pt_sanitize_io_entry_name_cstr(char *buf, size_t cap) {
     }
 }
 
-static CFTypeRef pt_spoof_ioreg_value_for_key(CFStringRef key, CFTypeRef orig_val, CFAllocatorRef allocator) CF_RETURNS_RETAINED {
+static CFTypeRef pt_spoof_ioreg_value_for_key(CFStringRef key,
+                                               CFTypeRef orig_val,
+                                               CFAllocatorRef allocator,
+                                               pt_ioreg_node_scope_t scope) CF_RETURNS_RETAINED {
     if (key == NULL || orig_val == NULL) {
         return NULL;
     }
     const pt_device_profile_t *profile = pt_get_active_device_profile();
-    const struct { CFStringRef k; const char *v; } kStrMap[] = {
-        { CFSTR("model"), profile->model },
-        { CFSTR("target-type"), profile->oem_id },
-        { CFSTR("target-sub-type"), profile->oem_id },
-        { CFSTR("model-number"), profile->model_number },
-        { CFSTR("regulatory-model-number"), profile->regulatory_model },
-        { CFSTR("region-info"), "LL/A" },
-        { CFSTR("platform-name"), "iphoneos" },
-        { CFSTR("product-name"), profile->marketing_name },
-        { CFSTR("product-description"), profile->marketing_name },
-        { CFSTR("product-soc-name"), profile->cpu_brand },
-        { CFSTR("manufacturer"), "Apple Inc." },
-    };
-    for (size_t i = 0; i < sizeof(kStrMap) / sizeof(kStrMap[0]); i++) {
-        if (CFEqual(key, kStrMap[i].k)) {
-            return pt_create_ioreg_cstr_like(kStrMap[i].v, orig_val, allocator);
+    if ((scope & PT_IOREG_SCOPE_GPU_AGX) != 0 && !(scope & PT_IOREG_SCOPE_PLATFORM)) {
+        if (CFEqual(key, CFSTR("model"))) {
+            return pt_create_ioreg_cstr_like(profile->gpu_name, orig_val, allocator);
         }
     }
-    if (CFEqual(key, CFSTR("compatible"))) {
-        return (CFGetTypeID(orig_val) == CFStringGetTypeID())
-            ? CFStringCreateWithCString(allocator, profile->oem_id, kCFStringEncodingUTF8)
-            : pt_create_compatible_cfdata(allocator);
-    }
-    if (CFEqual(key, CFSTR("chip-id"))) {
-        uint32_t chip = pt_mg_chip_id(profile);
-        if (CFGetTypeID(orig_val) == CFNumberGetTypeID()) {
-            int32_t s32 = (int32_t)chip;
-            return CFNumberCreate(allocator, kCFNumberSInt32Type, &s32);
+    if ((scope & PT_IOREG_SCOPE_PLATFORM) != 0) {
+        if (CFEqual(key, CFSTR("OS Build Version"))) {
+            const char *bld = NULL;
+            pt_get_effective_ios_version_and_build(NULL, &bld);
+            return pt_create_ioreg_cstr_like((bld != NULL && bld[0] != '\0') ? bld : "22D63", orig_val, allocator);
         }
-        if (CFGetTypeID(orig_val) == CFDataGetTypeID()) {
-            if (CFDataGetLength((CFDataRef)orig_val) == 8) {
-                uint64_t chip64 = OSSwapHostToLittleInt64((uint64_t)chip);
-                return CFDataCreate(allocator, (const UInt8 *)&chip64, sizeof(chip64));
-            }
-            uint32_t chip32 = OSSwapHostToLittleInt32(chip);
-            return CFDataCreate(allocator, (const UInt8 *)&chip32, sizeof(chip32));
+        if (CFEqual(key, CFSTR("target-type"))) {
+            char target_buf[64] = {0};
+            pt_format_target_type(profile->oem_id, target_buf, sizeof(target_buf));
+            return pt_create_ioreg_cstr_like(target_buf[0] != '\0' ? target_buf : profile->oem_id,
+                                             orig_val, allocator);
         }
-        return NULL;
-    }
-    if (CFEqual(key, CFSTR("gpu-core-count"))) {
-        uint32_t eff_cores = pt_get_effective_gpu_cores();
-        if (CFGetTypeID(orig_val) == CFNumberGetTypeID()) {
-            int32_t cores = (int32_t)eff_cores;
-            return CFNumberCreate(allocator, kCFNumberSInt32Type, &cores);
+        if (CFEqual(key, CFSTR("target-sub-type"))) {
+            return pt_create_ioreg_cstr_like(profile->oem_id, orig_val, allocator);
         }
-        if (CFGetTypeID(orig_val) == CFDataGetTypeID() && CFDataGetLength((CFDataRef)orig_val) == sizeof(uint32_t)) {
-            return CFDataCreate(allocator, (const UInt8 *)&eff_cores, sizeof(eff_cores));
-        }
-        return NULL;
-    }
-    if (CFEqual(key, CFSTR("metal-plugin-name")) || CFEqual(key, CFSTR("MetalPluginName"))) {
-        char plugin[64];
-        snprintf(plugin, sizeof(plugin), "AGXMetal%s", pt_get_effective_gpu_gen_cstr());
-        return pt_create_ioreg_cstr_like(plugin, orig_val, allocator);
-    }
-    if (CFEqual(key, CFSTR("MetalPluginClassName"))) {
-        char orig_buf[128] = {0};
-        if (CFGetTypeID(orig_val) == CFStringGetTypeID()) {
-            CFStringGetCString((CFStringRef)orig_val, orig_buf, (CFIndex)sizeof(orig_buf), kCFStringEncodingUTF8);
-        } else if (CFGetTypeID(orig_val) == CFDataGetTypeID()) {
-            CFIndex dlen = CFDataGetLength((CFDataRef)orig_val);
-            if (dlen > 0 && dlen < (CFIndex)sizeof(orig_buf)) {
-                memcpy(orig_buf, CFDataGetBytePtr((CFDataRef)orig_val), (size_t)dlen);
-                orig_buf[dlen] = '\0';
+        const char *soc = (profile->soc_code != NULL && profile->soc_code[0] != '\0') ? profile->soc_code : "t8103";
+        const struct { CFStringRef k; const char *v; } kPlatformStrMap[] = {
+            { CFSTR("model"), profile->model },
+            { CFSTR("model-number"), profile->model_number },
+            { CFSTR("regulatory-model-number"), profile->regulatory_model },
+            { CFSTR("region-info"), "LL/A" },
+            { CFSTR("platform-name"), soc },
+            { CFSTR("product-name"), profile->marketing_name },
+            { CFSTR("product-description"), profile->marketing_name },
+            { CFSTR("manufacturer"), "Apple Inc." },
+        };
+        for (size_t i = 0; i < sizeof(kPlatformStrMap) / sizeof(kPlatformStrMap[0]); i++) {
+            if (CFEqual(key, kPlatformStrMap[i].k)) {
+                return pt_create_ioreg_cstr_like(kPlatformStrMap[i].v, orig_val, allocator);
             }
         }
-        char plugin[96];
-        snprintf(plugin, sizeof(plugin), (strstr(orig_buf, "Device") != NULL) ? "AGXMetal%sDevice" : "AGXMetal%s",
-                 pt_get_effective_gpu_gen_cstr());
-        return pt_create_ioreg_cstr_like(plugin, orig_val, allocator);
+        if (CFEqual(key, CFSTR("compatible"))) {
+            return (CFGetTypeID(orig_val) == CFStringGetTypeID())
+                ? CFStringCreateWithCString(allocator, profile->oem_id, kCFStringEncodingUTF8)
+                : pt_create_compatible_cfdata(allocator);
+        }
     }
-    if (CFEqual(key, CFSTR("name")) || CFEqual(key, CFSTR("IOClass")) || CFEqual(key, CFSTR("CFBundleIdentifier"))) {
+    if ((scope & (PT_IOREG_SCOPE_SOC_ARMIO | PT_IOREG_SCOPE_PLATFORM)) != 0) {
+        if (CFEqual(key, CFSTR("product-soc-name"))) {
+            return pt_create_ioreg_cstr_like(profile->cpu_brand, orig_val, allocator);
+        }
+        if (CFEqual(key, CFSTR("chip-id"))) {
+            uint32_t chip = pt_mg_chip_id(profile);
+            if (CFGetTypeID(orig_val) == CFNumberGetTypeID()) {
+                int32_t s32 = (int32_t)chip;
+                return CFNumberCreate(allocator, kCFNumberSInt32Type, &s32);
+            }
+            if (CFGetTypeID(orig_val) == CFDataGetTypeID()) {
+                if (CFDataGetLength((CFDataRef)orig_val) == 8) {
+                    uint64_t chip64 = OSSwapHostToLittleInt64((uint64_t)chip);
+                    return CFDataCreate(allocator, (const UInt8 *)&chip64, sizeof(chip64));
+                }
+                uint32_t chip32 = OSSwapHostToLittleInt32(chip);
+                return CFDataCreate(allocator, (const UInt8 *)&chip32, sizeof(chip32));
+            }
+            return NULL;
+        }
+    }
+    if ((scope & PT_IOREG_SCOPE_GPU_AGX) != 0) {
+        if (CFEqual(key, CFSTR("gpu-core-count"))) {
+            uint32_t eff_cores = pt_get_effective_gpu_cores();
+            if (CFGetTypeID(orig_val) == CFNumberGetTypeID()) {
+                int32_t cores = (int32_t)eff_cores;
+                return CFNumberCreate(allocator, kCFNumberSInt32Type, &cores);
+            }
+            if (CFGetTypeID(orig_val) == CFDataGetTypeID() && CFDataGetLength((CFDataRef)orig_val) == sizeof(uint32_t)) {
+                return CFDataCreate(allocator, (const UInt8 *)&eff_cores, sizeof(eff_cores));
+            }
+            return NULL;
+        }
+        if (CFEqual(key, CFSTR("metal-plugin-name")) || CFEqual(key, CFSTR("MetalPluginName"))) {
+            char plugin[64];
+            snprintf(plugin, sizeof(plugin), "AGXMetal%s", pt_get_effective_gpu_gen_cstr());
+            return pt_create_ioreg_cstr_like(plugin, orig_val, allocator);
+        }
+        if (CFEqual(key, CFSTR("MetalPluginClassName"))) {
+            char orig_buf[128] = {0};
+            if (CFGetTypeID(orig_val) == CFStringGetTypeID()) {
+                CFStringGetCString((CFStringRef)orig_val, orig_buf, (CFIndex)sizeof(orig_buf), kCFStringEncodingUTF8);
+            } else if (CFGetTypeID(orig_val) == CFDataGetTypeID()) {
+                CFIndex dlen = CFDataGetLength((CFDataRef)orig_val);
+                if (dlen > 0 && dlen < (CFIndex)sizeof(orig_buf)) {
+                    memcpy(orig_buf, CFDataGetBytePtr((CFDataRef)orig_val), (size_t)dlen);
+                    orig_buf[dlen] = '\0';
+                }
+            }
+            const char *fmt = "AGXMetal%s";
+            if (strstr(orig_buf, "Device") != NULL) {
+                fmt = (strstr(orig_buf, "Metal") == NULL) ? "AGX%sDevice" : "AGXMetal%sDevice";
+            }
+            char plugin[96];
+            snprintf(plugin, sizeof(plugin), fmt, pt_get_effective_gpu_gen_cstr());
+            return pt_create_ioreg_cstr_like(plugin, orig_val, allocator);
+        }
+        if (CFEqual(key, CFSTR("IONameMatched"))) {
+            char val[64];
+            snprintf(val, sizeof(val), "gpu,%s", (profile->soc_code != NULL) ? profile->soc_code : "t8103");
+            return pt_create_ioreg_cstr_like(val, orig_val, allocator);
+        }
+        if (CFEqual(key, CFSTR("IONameMatch"))) {
+            NSString *val = [NSString stringWithFormat:@"gpu,%s", (profile->soc_code != NULL) ? profile->soc_code : "t8103"];
+            return CFBridgingRetain(@[ val ]);
+        }
+        if (CFEqual(key, CFSTR("MetalStatisticsName"))) {
+            char val[96];
+            snprintf(val, sizeof(val), "AGXMetalStatisticsExternal%s", pt_get_effective_gpu_gen_cstr());
+            return pt_create_ioreg_cstr_like(val, orig_val, allocator);
+        }
+        if (CFEqual(key, CFSTR("GPUConfigurationVariable")) && CFGetTypeID(orig_val) == CFDictionaryGetTypeID()) {
+            NSMutableDictionary *mut = [(__bridge NSDictionary *)orig_val mutableCopy];
+            const char *genCStr = pt_get_effective_gpu_gen_cstr();
+            uint32_t effCores = pt_get_effective_gpu_cores();
+            int gpuGenNum = (genCStr != NULL && (genCStr[0] == 'G' || genCStr[0] == 'g')) ? atoi(genCStr + 1) : 13;
+            if (gpuGenNum <= 0) gpuGenNum = 13;
+            mut[@"gpu_gen"] = @(gpuGenNum);
+            mut[@"num_cores"] = @(effCores);
+            mut[@"num_mgpus"] = @(1);
+            mut[@"num_gps"] = @(1);
+            if (mut[@"num_frags"] != nil) {
+                mut[@"num_frags"] = @(effCores);
+            }
+            size_t glen = (genCStr != NULL) ? strlen(genCStr) : 0U;
+            if (glen > 0U) {
+                char varStr[2] = { genCStr[glen - 1U], '\0' };
+                mut[@"gpu_var"] = [NSString stringWithUTF8String:varStr];
+            }
+            uint32_t shift = (effCores > 0U && effCores <= 30U) ? effCores : 8U;
+            mut[@"core_mask_list"] = @[ @((1ULL << shift) - 1ULL) ];
+            return CFBridgingRetain([mut copy]);
+        }
+        if (!(scope & PT_IOREG_SCOPE_PLATFORM) &&
+            (CFEqual(key, CFSTR("CFBundleIdentifier")) ||
+             CFEqual(key, CFSTR("IOPersonalityPublisher")) ||
+             CFEqual(key, CFSTR("CFBundleIdentifierKernel")))) {
+            char bundleID[96];
+            snprintf(bundleID, sizeof(bundleID), "com.apple.AGX%s", pt_get_effective_gpu_gen_cstr());
+            return pt_create_ioreg_cstr_like(bundleID, orig_val, allocator);
+        }
+    }
+    if (CFEqual(key, CFSTR("name")) ||
+        CFEqual(key, CFSTR("IOClass")) ||
+        CFEqual(key, CFSTR("CFBundleIdentifier")) ||
+        CFEqual(key, CFSTR("IOPersonalityPublisher")) ||
+        CFEqual(key, CFSTR("CFBundleIdentifierKernel"))) {
         if (CFGetTypeID(orig_val) == CFDataGetTypeID()) {
             if (!pt_ioreg_key_is_string_list_data(key)) {
                 return NULL;
@@ -325,7 +474,9 @@ static CFTypeRef pt_spoof_ioreg_value_for_key(CFStringRef key, CFTypeRef orig_va
             strlcpy(orig_copy, buf, sizeof(orig_copy));
             if (CFEqual(key, CFSTR("IOClass"))) {
                 pt_sanitize_io_class_cstr(buf, sizeof(buf));
-            } else if (CFEqual(key, CFSTR("CFBundleIdentifier"))) {
+            } else if (CFEqual(key, CFSTR("CFBundleIdentifier")) ||
+                       CFEqual(key, CFSTR("IOPersonalityPublisher")) ||
+                       CFEqual(key, CFSTR("CFBundleIdentifierKernel"))) {
                 pt_sanitize_io_bundle_id_cstr(buf, sizeof(buf));
             } else if (pt_cstr_contains_macos_token(buf)) {
                 strlcpy(buf, profile->model, sizeof(buf));
@@ -359,7 +510,9 @@ static CFTypeRef pt_ioreg_property_common(mach_port_t entry,
         if (pt_is_blocked_ioreg_key(key)) {
             return NULL;
         }
-        if (pt_is_smart_battery_entry(entry)) {
+        BOOL may_be_battery_key = (pt_is_blocked_battery_ioreg_key(key) ||
+                                   pt_is_spoofed_battery_ioreg_key(key));
+        if (may_be_battery_key && pt_is_smart_battery_entry(entry)) {
             if (pt_is_blocked_battery_ioreg_key(key)) {
                 return NULL;
             }
@@ -374,7 +527,8 @@ static CFTypeRef pt_ioreg_property_common(mach_port_t entry,
         : IORegistryEntryCreateCFProperty(entry, key, allocator, options);
     if (orig != NULL && app_caller) {
         if (key != NULL && pt_is_spoofed_ioreg_key(key)) {
-            CFTypeRef spoofed = pt_spoof_ioreg_value_for_key(key, orig, allocator);
+            pt_ioreg_node_scope_t scope = pt_classify_ioreg_entry(entry, is_search);
+            CFTypeRef spoofed = pt_spoof_ioreg_value_for_key(key, orig, allocator, scope);
             if (spoofed != NULL) {
                 CFRelease(orig);
                 return spoofed;
@@ -397,7 +551,9 @@ static CFTypeRef pt_IORegistryEntrySearchCFProperty(mach_port_t entry, const cha
     return pt_ioreg_property_common(entry, plane, YES, key, allocator, options, __builtin_return_address(0));
 }
 
-static void pt_sanitize_ioreg_cfproperties_dict(NSMutableDictionary *dict, CFAllocatorRef allocator) {
+static void pt_sanitize_ioreg_cfproperties_dict(NSMutableDictionary *dict,
+                                                CFAllocatorRef allocator,
+                                                pt_ioreg_node_scope_t scope) {
     if (dict == nil) {
         return;
     }
@@ -407,7 +563,7 @@ static void pt_sanitize_ioreg_cfproperties_dict(NSMutableDictionary *dict, CFAll
     for (NSString *k in pt_spoofed_ioreg_keys_list()) {
         id cur = dict[k];
         if (cur != nil) {
-            CFTypeRef repl = pt_spoof_ioreg_value_for_key((__bridge CFStringRef)k, (__bridge CFTypeRef)cur, allocator);
+            CFTypeRef repl = pt_spoof_ioreg_value_for_key((__bridge CFStringRef)k, (__bridge CFTypeRef)cur, allocator, scope);
             if (repl != NULL) {
                 dict[k] = (__bridge_transfer id)repl;
             }
@@ -438,8 +594,9 @@ static kern_return_t pt_IORegistryEntryCreateCFProperties(mach_port_t entry, CFM
         pt_is_bypass_enabled() &&
         !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
         NSMutableDictionary *propsDict = (__bridge NSMutableDictionary *)(*properties);
-        pt_sanitize_ioreg_cfproperties_dict(propsDict, allocator);
-        if (pt_is_smart_battery_entry(entry)) {
+        pt_ioreg_node_scope_t scope = pt_classify_ioreg_entry(entry, NO);
+        pt_sanitize_ioreg_cfproperties_dict(propsDict, allocator, scope);
+        if ((scope & PT_IOREG_SCOPE_BATTERY) != 0) {
             pt_sanitize_smart_battery_cfproperties_dict(propsDict, allocator);
         }
     }
@@ -558,11 +715,41 @@ static BOOL pt_io_entry_is_hidden(io_registry_entry_t entry) {
 }
 
 extern mach_port_t IOServiceGetMatchingService(mach_port_t mainPort, CFDictionaryRef matching);
+static uint64_t pt_cached_real_agx_registry_id(void);
+
+static CFDictionaryRef pt_copy_translated_matching_dict_for_host(CFDictionaryRef matching) CF_RETURNS_RETAINED {
+    if (matching == NULL || CFGetTypeID(matching) != CFDictionaryGetTypeID()) {
+        return NULL;
+    }
+    NSDictionary *dict = (__bridge NSDictionary *)matching;
+    id regIDObj = dict[@"IORegistryEntryID"];
+    if (![regIDObj isKindOfClass:[NSNumber class]]) {
+        return NULL;
+    }
+    if ([(NSNumber *)regIDObj unsignedLongLongValue] != pt_get_spoofed_mtl_registry_id()) {
+        return NULL;
+    }
+    uint64_t realAgxID = pt_cached_real_agx_registry_id();
+    if (realAgxID == 0ULL) {
+        return NULL;
+    }
+    NSMutableDictionary *mut = [dict mutableCopy];
+    mut[@"IORegistryEntryID"] = @(realAgxID);
+    return CFBridgingRetain(mut);
+}
+
 static mach_port_t pt_IOServiceGetMatchingService(mach_port_t mainPort, CFDictionaryRef matching) {
     BOOL app_caller = pt_is_app_bypass_caller(__builtin_return_address(0));
     if (matching != NULL && app_caller && pt_is_blocked_ioservice_matching(matching)) {
         CFRelease(matching);
         return MACH_PORT_NULL;
+    }
+    if (app_caller && matching != NULL) {
+        CFDictionaryRef translated = pt_copy_translated_matching_dict_for_host(matching);
+        if (translated != NULL) {
+            CFRelease(matching);
+            matching = translated;
+        }
     }
     mach_port_t entry = IOServiceGetMatchingService(mainPort, matching);
     if (app_caller && entry != MACH_PORT_NULL) {
@@ -583,14 +770,20 @@ static mach_port_t pt_IOServiceGetMatchingService(mach_port_t mainPort, CFDictio
 
 extern kern_return_t IOServiceGetMatchingServices(mach_port_t mainPort, CFDictionaryRef matching, uint32_t *existing);
 static kern_return_t pt_IOServiceGetMatchingServices(mach_port_t mainPort, CFDictionaryRef matching, uint32_t *existing) {
-    if (matching != NULL &&
-        pt_is_app_bypass_caller(__builtin_return_address(0)) &&
-        pt_is_blocked_ioservice_matching(matching)) {
+    BOOL app_caller = pt_is_app_bypass_caller(__builtin_return_address(0));
+    if (matching != NULL && app_caller && pt_is_blocked_ioservice_matching(matching)) {
         CFRelease(matching);
         if (existing != NULL) {
             *existing = MACH_PORT_NULL;
         }
-        return KERN_SUCCESS;
+        return kIOReturnNotFound;
+    }
+    if (app_caller && matching != NULL) {
+        CFDictionaryRef translated = pt_copy_translated_matching_dict_for_host(matching);
+        if (translated != NULL) {
+            CFRelease(matching);
+            matching = translated;
+        }
     }
     return IOServiceGetMatchingServices(mainPort, matching, existing);
 }
@@ -786,7 +979,7 @@ static CFTypeRef pt_create_sanitized_ioreg_cfvalue_if_changed(CFTypeRef val, CFS
                 continue;
             }
             if (pt_is_spoofed_ioreg_key(kcf)) {
-                CFTypeRef sp = pt_spoof_ioreg_value_for_key(kcf, (__bridge CFTypeRef)curVal, allocator);
+                CFTypeRef sp = pt_spoof_ioreg_value_for_key(kcf, (__bridge CFTypeRef)curVal, allocator, PT_IOREG_SCOPE_NONE);
                 if (sp != NULL) {
                     if (mut == nil) mut = [dict mutableCopy];
                     mut[keyStr] = (__bridge_transfer id)sp;
@@ -941,6 +1134,44 @@ static kern_return_t pt_IORegistryEntryGetProperty(io_registry_entry_t entry,
             CFRelease(key);
             return kIOReturnNotFound;
         }
+        if (key != NULL &&
+            (pt_is_blocked_battery_ioreg_key(key) || pt_is_spoofed_battery_ioreg_key(key)) &&
+            pt_is_smart_battery_entry(entry)) {
+            if (pt_is_blocked_battery_ioreg_key(key)) {
+                pt_shield_hit(PT_SHIELD_IOREG_MAC_BLOCKED);
+                CFRelease(key);
+                return kIOReturnNotFound;
+            }
+            CFTypeRef batt_val = pt_spoof_smart_battery_property(key, kCFAllocatorDefault);
+            if (batt_val != NULL) {
+                uint32_t cap_in = (size != NULL) ? *size : 0U;
+                uint8_t val_bytes[16];
+                uint32_t val_len = 0U;
+                if (CFGetTypeID(batt_val) == CFBooleanGetTypeID()) {
+                    val_bytes[0] = (batt_val == kCFBooleanTrue) ? 1U : 0U;
+                    val_len = 1U;
+                } else if (CFGetTypeID(batt_val) == CFNumberGetTypeID()) {
+                    int32_t v32 = 0;
+                    if (CFNumberGetValue((CFNumberRef)batt_val, kCFNumberSInt32Type, &v32)) {
+                        memcpy(val_bytes, &v32, sizeof(v32));
+                        val_len = (uint32_t)sizeof(v32);
+                    }
+                }
+                CFRelease(batt_val);
+                if (val_len > 0U && buffer != NULL && size != NULL) {
+                    pt_shield_hit(PT_SHIELD_IOREG_SPOOFED);
+                    if (val_len <= cap_in) {
+                        memcpy(buffer, val_bytes, val_len);
+                        *size = val_len;
+                        CFRelease(key);
+                        return KERN_SUCCESS;
+                    }
+                    *size = val_len;
+                    CFRelease(key);
+                    return kIOReturnNoSpace;
+                }
+            }
+        }
     }
     uint32_t cap = (size != NULL) ? *size : 0U;
     kern_return_t kr = pt_orig_IORegistryEntryGetProperty(entry, propertyName, buffer, size);
@@ -953,7 +1184,8 @@ static kern_return_t pt_IORegistryEntryGetProperty(io_registry_entry_t entry,
                                                         (CFIndex)cur_len,
                                                         kCFAllocatorNull);
             if (raw != NULL) {
-                CFTypeRef spoofed = pt_spoof_ioreg_value_for_key(key, raw, kCFAllocatorDefault);
+                pt_ioreg_node_scope_t scope = pt_classify_ioreg_entry(entry, NO);
+                CFTypeRef spoofed = pt_spoof_ioreg_value_for_key(key, raw, kCFAllocatorDefault, scope);
                 CFRelease(raw);
                 if (spoofed != NULL) {
                     if (CFGetTypeID(spoofed) == CFDataGetTypeID()) {
@@ -1397,7 +1629,7 @@ float pt_get_shared_spoofed_battery_level(void) {
             h ^= (uint32_t)(*p);
             h *= 16777619U;
         }
-        s_seed_pct = 76U + (h % 12U);
+        s_seed_pct = 78U + (h % 14U);
     });
     uint64_t elapsed_sec = 0;
     struct timespec now;
@@ -1405,30 +1637,21 @@ float pt_get_shared_spoofed_battery_level(void) {
         now.tv_sec > 0 && (uint64_t)now.tv_sec >= s_start_sec) {
         elapsed_sec = (uint64_t)now.tv_sec - s_start_sec;
     }
-    uint64_t steps = elapsed_sec / 420ULL;
-    const int32_t span = 20; // [68..87] inclusive
-    int32_t base_off = (int32_t)(s_seed_pct - 68U);
-    int32_t cycle = (int32_t)(steps % (uint64_t)(2 * (span - 1)));
-    int32_t pos = base_off - cycle;
-    while (pos < 0 || pos >= span) {
-        if (pos < 0) {
-            pos = -pos;
-        }
-        if (pos >= span) {
-            pos = 2 * (span - 1) - pos;
-        }
-    }
-    int32_t pct = 68 + pos;
-    if (pct < 68) pct = 68;
-    if (pct > 87) pct = 87;
+    uint64_t steps = elapsed_sec / 480ULL;
+    int32_t pct = (int32_t)s_seed_pct - (steps > 100ULL ? 100 : (int32_t)steps);
+    if (pct < PT_BATTERY_MIN_PCT) pct = PT_BATTERY_MIN_PCT;
+    if (pct > PT_BATTERY_MAX_PCT) pct = PT_BATTERY_MAX_PCT;
     return (float)pct / 100.0f;
 }
 
 static CFDictionaryRef pt_get_spoofed_iops_battery_dict(void) {
     static os_unfair_lock s_iops_lock = OS_UNFAIR_LOCK_INIT;
-    static CFDictionaryRef s_dicts[20] = {0};
+    static CFDictionaryRef s_dicts[PT_BATTERY_CACHE_SLOTS] = {0};
     int32_t cur_cap = pt_get_clamped_battery_percent();
-    size_t idx = (size_t)(cur_cap - 68);
+    size_t idx = (size_t)(cur_cap - PT_BATTERY_MIN_PCT);
+    if (idx >= PT_BATTERY_CACHE_SLOTS) {
+        idx = 0;
+    }
     os_unfair_lock_lock(&s_iops_lock);
     CFDictionaryRef cached = s_dicts[idx];
     os_unfair_lock_unlock(&s_iops_lock);
@@ -1436,7 +1659,7 @@ static CFDictionaryRef pt_get_spoofed_iops_battery_dict(void) {
         return cached;
     }
 
-    int32_t max_cap = 100, time_to_empty = 300, neg_one = -1;
+    int32_t max_cap = 100, time_to_empty = cur_cap * 4, neg_one = -1;
     CFNumberRef curNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &cur_cap);
     CFNumberRef maxNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &max_cap);
     CFNumberRef emptyNum = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &time_to_empty);
@@ -1528,7 +1751,9 @@ static CFStringRef pt_IOPSGetProvidingPowerSourceType(CFTypeRef snapshot) {
 }
 
 static CFTimeInterval pt_IOPSGetTimeRemainingEstimate(void) {
-    return pt_is_app_bypass_caller(__builtin_return_address(0)) ? 18000.0 : IOPSGetTimeRemainingEstimate();
+    return pt_is_app_bypass_caller(__builtin_return_address(0))
+        ? (CFTimeInterval)(pt_get_clamped_battery_percent() * 240.0)
+        : IOPSGetTimeRemainingEstimate();
 }
 
 static Boolean pt_IOPSDrawingUnlimitedPower(void) {
@@ -1699,6 +1924,14 @@ typedef enum {
     PT_MG_SCREEN_DIMS,
     PT_MG_CPU_ARCH,
     PT_MG_ARTWORK_TRAITS,
+    PT_MG_REGION_INFO,
+    PT_MG_REGION_CODE,
+    PT_MG_DEVICE_VARIANT,
+    PT_MG_MAIN_SCREEN_PITCH,
+    PT_MG_DYNAMIC_ISLAND,
+    PT_MG_HAPTICS_CAPABILITY,
+    PT_MG_HAS_ANE,
+    PT_MG_DEVICE_COLOR,
     PT_MG_NULL_INVALID,
     PT_MG_NULL_VALID,
 } pt_mg_key_kind_t;
@@ -1714,13 +1947,15 @@ static NSDictionary<NSString *, NSNumber *> *pt_mg_key_kind_map(void) {
             { "UserAssignedDeviceName", PT_MG_DEVICE_CLASS_NAME }, { "ComputerName", PT_MG_DEVICE_CLASS_NAME },
             { "ProductName", PT_MG_PRODUCT_NAME }, { "ProductVersion", PT_MG_PRODUCT_VERSION },
             { "BuildVersion", PT_MG_BUILD_VERSION }, { "ProductBuildVersion", PT_MG_BUILD_VERSION },
+            { "SupplementalBuildVersion", PT_MG_BUILD_VERSION },
             { "ModelNumber", PT_MG_MODEL_NUMBER }, { "RegulatoryModelNumber", PT_MG_REGULATORY_MODEL },
             { "marketing-name", PT_MG_MARKETING_NAME }, { "SerialNumber", PT_MG_SERIAL_NUMBER },
+            { "MLBSerialNumber", PT_MG_NULL_VALID },
             { "UniqueDeviceID", PT_MG_UNIQUE_DEVICE_ID }, { "ChipID", PT_MG_CHIP_ID },
             { "BoardId", PT_MG_BOARD_ID }, { "DeviceFamily", PT_MG_DEVICE_FAMILY },
             { "SupportedDeviceFamilies", PT_MG_DEVICE_FAMILY }, { "DeviceClassNumber", PT_MG_DEVICE_CLASS_NUMBER },
             { "UserInterfaceIdiom", PT_MG_UI_IDIOM }, { "ipad", PT_MG_IS_IPAD }, { "iphone", PT_MG_IS_IPHONE },
-            { "HasBattery", PT_MG_TRUE }, { "BatteryCurrentCapacity", PT_MG_BATTERY_CAP },
+            { "HasBattery", PT_MG_TRUE }, { "HasSpringBoard", PT_MG_TRUE }, { "BatteryCurrentCapacity", PT_MG_BATTERY_CAP },
             { "BatteryIsCharging", PT_MG_FALSE }, { "ExternalPowerSourceConnected", PT_MG_FALSE },
             { "TouchIDCapability", PT_MG_TOUCH_ID }, { "HasMesa", PT_MG_TOUCH_ID },
             { "PearlIDCapability", PT_MG_PEARL_ID }, { "HasPearl", PT_MG_PEARL_ID },
@@ -1731,6 +1966,23 @@ static NSDictionary<NSString *, NSNumber *> *pt_mg_key_kind_map(void) {
             { "has-si-dev-tree", PT_MG_FALSE }, { "InternalBuild", PT_MG_FALSE },
             { "ArtworkTraits", PT_MG_ARTWORK_TRAITS }, { "CompatibleDeviceFallback", PT_MG_NULL_INVALID },
             { "DieId", PT_MG_NULL_VALID }, { "UniqueChipID", PT_MG_NULL_VALID }, { "SysCfgDict", PT_MG_NULL_VALID },
+            { "RegionInfo", PT_MG_REGION_INFO }, { "RegionCode", PT_MG_REGION_CODE },
+            { "DeviceVariant", PT_MG_DEVICE_VARIANT },
+            { "PhysicalHardwareNameString", PT_MG_MARKETING_NAME },
+            { "main-screen-pitch", PT_MG_MAIN_SCREEN_PITCH },
+            { "DeviceSupportsFaceID", PT_MG_PEARL_ID },
+            { "DeviceSupportsDynamicIsland", PT_MG_DYNAMIC_ISLAND },
+            { "DeviceSupports3DTouch", PT_MG_FALSE },
+            { "IsSimulator", PT_MG_FALSE }, { "IsVirtualDevice", PT_MG_FALSE },
+            { "DeviceSupportsHaptics", PT_MG_NOT_IPAD },
+            { "DeviceSupportsTapticEngine", PT_MG_NOT_IPAD },
+            { "DeviceSupportsAutoLowPowerMode", PT_MG_NOT_IPAD },
+            { "MaxHapticsCapability", PT_MG_HAPTICS_CAPABILITY },
+            { "HasSEP", PT_MG_TRUE },
+            { "HasAppleNeuralEngine", PT_MG_HAS_ANE },
+            { "DeviceColor", PT_MG_DEVICE_COLOR }, { "DeviceEnclosureColor", PT_MG_DEVICE_COLOR },
+            { "ReleaseType", PT_MG_NULL_VALID }, { "WifiAddress", PT_MG_NULL_VALID },
+            { "BluetoothAddress", PT_MG_NULL_VALID }, { "EthernetMacAddress", PT_MG_NULL_VALID },
         };
         NSMutableDictionary<NSString *, NSNumber *> *map =
             [NSMutableDictionary dictionaryWithCapacity:(sizeof(kSpecs) / sizeof(kSpecs[0])) * 2];
@@ -1831,11 +2083,30 @@ static BOOL pt_mg_lookup_spoofed(CFStringRef question, CFTypeRef *out_retained) 
         case PT_MG_DEVICE_CLASS_NUMBER: PT_MG_RET_S32(profile->is_ipad ? 3 : 1);
         case PT_MG_UI_IDIOM:          PT_MG_RET_S32(profile->is_ipad ? 1 : 0);
         case PT_MG_BATTERY_CAP:       PT_MG_RET_S32(pt_get_clamped_battery_percent());
-        case PT_MG_SCREEN_W:          PT_MG_RET_S32(profile->native_width);
-        case PT_MG_SCREEN_H:          PT_MG_RET_S32(profile->native_height);
+        case PT_MG_SCREEN_W: {
+            int32_t effW = (int32_t)profile->native_width;
+            (void)pt_get_effective_screen_portrait_pixels(&effW, NULL);
+            PT_MG_RET_S32(effW);
+        }
+        case PT_MG_SCREEN_H: {
+            int32_t effH = (int32_t)profile->native_height;
+            (void)pt_get_effective_screen_portrait_pixels(NULL, &effH);
+            PT_MG_RET_S32(effH);
+        }
         case PT_MG_SCREEN_SCALE: {
             double sc = profile->native_scale;
             *out_retained = CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &sc);
+            return YES;
+        }
+        case PT_MG_MAIN_SCREEN_PITCH: {
+            double pitch = 460.0;
+            if (profile->is_ipad) {
+                pitch = 264.0;
+            } else if (strcmp(profile->model, "iPhone12,5") == 0 ||
+                       strcmp(profile->model, "iPhone14,3") == 0) {
+                pitch = 458.0;
+            }
+            *out_retained = CFNumberCreate(kCFAllocatorDefault, kCFNumberDoubleType, &pitch);
             return YES;
         }
         case PT_MG_IS_IPAD:           PT_MG_RET_BOOL(profile->is_ipad);
@@ -1845,15 +2116,26 @@ static BOOL pt_mg_lookup_spoofed(CFStringRef question, CFTypeRef *out_retained) 
         case PT_MG_FALSE:             PT_MG_RET_BOOL(NO);
         case PT_MG_TOUCH_ID:          PT_MG_RET_BOOL(!profile->has_face_id);
         case PT_MG_PEARL_ID:          PT_MG_RET_BOOL(profile->has_face_id);
+        case PT_MG_DYNAMIC_ISLAND:    PT_MG_RET_BOOL(!profile->is_ipad && profile->native_width >= 1290U);
+        case PT_MG_HAPTICS_CAPABILITY: PT_MG_RET_S32(profile->is_ipad ? 0 : 2);
+        case PT_MG_HAS_ANE:           PT_MG_RET_BOOL(strcmp(profile->model, "iPad6,7") != 0);
+        case PT_MG_REGION_INFO:       PT_MG_RET_CFSTR(CFSTR("LL/A"));
+        case PT_MG_REGION_CODE:       PT_MG_RET_CFSTR(CFSTR("LL"));
+        case PT_MG_DEVICE_VARIANT:    PT_MG_RET_CFSTR(CFSTR("A"));
+        case PT_MG_DEVICE_COLOR:      PT_MG_RET_CFSTR(CFSTR("1"));
         case PT_MG_DEVICE_FAMILY:
             *out_retained = CFBridgingRetain(@[ @(profile->is_ipad ? 2 : 1) ]);
             return YES;
-        case PT_MG_SCREEN_DIMS:
+        case PT_MG_SCREEN_DIMS: {
+            int32_t effW = (int32_t)profile->native_width;
+            int32_t effH = (int32_t)profile->native_height;
+            (void)pt_get_effective_screen_portrait_pixels(&effW, &effH);
             *out_retained = CFBridgingRetain(@{
-                @"Width": @((int32_t)profile->native_width),
-                @"Height": @((int32_t)profile->native_height),
+                @"Width": @(effW),
+                @"Height": @(effH),
             });
             return YES;
+        }
         case PT_MG_ARTWORK_TRAITS:
             *out_retained = CFBridgingRetain(@{
                 @"ArtworkDeviceIdiom": profile->is_ipad ? @"ipad" : @"iphone",
@@ -2039,6 +2321,44 @@ __attribute__((visibility("hidden"))) bool pt_MGIsQuestionValid(CFStringRef ques
     return (MGIsQuestionValid != NULL) ? MGIsQuestionValid(question) : false;
 }
 
+static uint64_t pt_cached_real_agx_registry_id(void) {
+    static uint64_t s_real_agx_rid = 0ULL;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AGXAccelerator"));
+        if (svc == IO_OBJECT_NULL) {
+            svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOAccelerator"));
+        }
+        if (svc != IO_OBJECT_NULL) {
+            uint64_t rid = 0ULL;
+            if (IORegistryEntryGetRegistryEntryID(svc, &rid) == KERN_SUCCESS) {
+                s_real_agx_rid = rid;
+            }
+            IOObjectRelease(svc);
+        }
+    });
+    return s_real_agx_rid;
+}
+
+static kern_return_t pt_IORegistryEntryGetRegistryEntryID(io_registry_entry_t entry, uint64_t *entryID) {
+    kern_return_t kr = IORegistryEntryGetRegistryEntryID(entry, entryID);
+    if (kr == KERN_SUCCESS && entryID != NULL && pt_is_app_bypass_caller(__builtin_return_address(0))) {
+        uint64_t realAgxID = pt_cached_real_agx_registry_id();
+        if ((realAgxID != 0ULL && *entryID == realAgxID) ||
+            IOObjectConformsTo(entry, "IOAccelerator") ||
+            IOObjectConformsTo(entry, "IOGPU")) {
+            *entryID = pt_get_spoofed_mtl_registry_id();
+        }
+    }
+    return kr;
+}
+
+static CFMutableDictionaryRef pt_IORegistryEntryIDMatching(uint64_t entryID) CF_RETURNS_RETAINED {
+    return IORegistryEntryIDMatching(entryID);
+}
+
+PT_INTERPOSE(pt_IORegistryEntryGetRegistryEntryID, IORegistryEntryGetRegistryEntryID)
+PT_INTERPOSE(pt_IORegistryEntryIDMatching, IORegistryEntryIDMatching)
 PT_INTERPOSE(pt_IORegistryEntryCreateCFProperty, IORegistryEntryCreateCFProperty)
 PT_INTERPOSE(pt_IORegistryEntrySearchCFProperty, IORegistryEntrySearchCFProperty)
 PT_INTERPOSE(pt_IORegistryEntryCreateCFProperties, IORegistryEntryCreateCFProperties)

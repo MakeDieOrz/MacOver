@@ -37,6 +37,69 @@ static NSArray *ps_filter_nsarray_lazy(NSArray *arr, BOOL (*shouldHide)(id)) {
     return (filtered != nil) ? [filtered copy] : arr;
 }
 
+static BOOL ps_is_hidden_desktop_font_url(NSURL *url);
+static _Thread_local BOOL s_tls_building_hidden_font_families = NO;
+
+static NSSet<NSString *> *ps_hidden_url_only_font_families(void) {
+    static NSSet<NSString *> *s_hiddenFamilies = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        s_tls_building_hidden_font_families = YES;
+        NSMutableSet<NSString *> *visibleNames = [[NSMutableSet alloc] init];
+        NSMutableSet<NSString *> *candidateHidden = [[NSMutableSet alloc] init];
+        @autoreleasepool {
+            CTFontCollectionRef col = CTFontCollectionCreateFromAvailableFonts(NULL);
+            if (col != NULL) {
+                CFArrayRef descs = CTFontCollectionCreateMatchingFontDescriptors(col);
+                if (descs != NULL) {
+                    CFIndex n = CFArrayGetCount(descs);
+                    CFTypeID strTypeID = CFStringGetTypeID();
+                    CFTypeID urlTypeID = CFURLGetTypeID();
+                    const CFStringRef kAttrKeys[3] = {
+                        kCTFontFamilyNameAttribute,
+                        kCTFontNameAttribute,
+                        kCTFontDisplayNameAttribute,
+                    };
+                    for (CFIndex i = 0; i < n; i++) {
+                        CTFontDescriptorRef d = (CTFontDescriptorRef)CFArrayGetValueAtIndex(descs, i);
+                        if (d == NULL) {
+                            continue;
+                        }
+                        CFTypeRef urlRef = CTFontDescriptorCopyAttribute(d, kCTFontURLAttribute);
+                        NSURL *url = (urlRef != NULL && CFGetTypeID(urlRef) == urlTypeID)
+                            ? [(__bridge NSURL *)urlRef copy]
+                            : nil;
+                        if (urlRef != NULL) {
+                            CFRelease(urlRef);
+                        }
+                        NSMutableSet<NSString *> *dst = (url == nil || !ps_is_hidden_desktop_font_url(url))
+                            ? visibleNames
+                            : candidateHidden;
+                        for (size_t k = 0; k < 3; k++) {
+                            CFTypeRef attrRef = CTFontDescriptorCopyAttribute(d, kAttrKeys[k]);
+                            if (attrRef != NULL) {
+                                if (CFGetTypeID(attrRef) == strTypeID) {
+                                    NSString *name = [(__bridge NSString *)attrRef copy];
+                                    if (name.length > 0) {
+                                        [dst addObject:name];
+                                    }
+                                }
+                                CFRelease(attrRef);
+                            }
+                        }
+                    }
+                    CFRelease(descs);
+                }
+                CFRelease(col);
+            }
+        }
+        [candidateHidden minusSet:visibleNames];
+        s_hiddenFamilies = [candidateHidden copy];
+        s_tls_building_hidden_font_families = NO;
+    });
+    return s_hiddenFamilies;
+}
+
 static BOOL ps_is_hidden_desktop_font_name(NSString *name) {
     if (![name isKindOfClass:[NSString class]] || name.length == 0) {
         return NO;
@@ -45,7 +108,16 @@ static BOOL ps_is_hidden_desktop_font_name(NSString *name) {
     if (trimmed.length == 0) {
         return NO;
     }
-    return pt_is_hidden_desktop_font_name_cstr([trimmed UTF8String]) ? YES : NO;
+    if (pt_is_hidden_desktop_font_name_cstr([trimmed UTF8String])) {
+        return YES;
+    }
+    if (!s_tls_building_hidden_font_families) {
+        NSSet<NSString *> *urlHidden = ps_hidden_url_only_font_families();
+        if (urlHidden != nil && [urlHidden containsObject:trimmed]) {
+            return YES;
+        }
+    }
+    return NO;
 }
 
 static BOOL ps_font_name_entry_is_hidden(id entry) {
@@ -137,17 +209,67 @@ static CFArrayRef pt_CTFontManagerCopyAvailablePostScriptNames(void) CF_RETURNS_
                                        __builtin_return_address(0));
 }
 
+static BOOL ps_is_app_owned_font_url(NSURL *url) {
+    if (![url isKindOfClass:[NSURL class]] || ![url isFileURL]) {
+        return NO;
+    }
+    NSString *path = url.path;
+    if (path.length == 0) {
+        return NO;
+    }
+    static NSString *s_bundlePath = nil;
+    static NSString *s_dataPath = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        s_bundlePath = [[[NSBundle mainBundle] bundlePath] copy];
+        if (pt_ensure_data_container_map() && s_real_data_container_dir[0] != '\0') {
+            s_dataPath = [[NSString stringWithUTF8String:s_real_data_container_dir] copy];
+        }
+    });
+    if (s_bundlePath.length > 0 && [path hasPrefix:s_bundlePath]) {
+        return YES;
+    }
+    if (s_dataPath.length > 0 && [path hasPrefix:s_dataPath]) {
+        return YES;
+    }
+    if ([path hasPrefix:@"/var/mobile/Containers/"] || [path hasPrefix:@"/private/var/mobile/Containers/"]) {
+        return YES;
+    }
+    return NO;
+}
+
 static BOOL ps_is_hidden_desktop_font_url(NSURL *url) {
     if (![url isKindOfClass:[NSURL class]]) {
         return NO;
     }
+    if (ps_is_app_owned_font_url(url)) {
+        return NO;
+    }
     NSString *path = url.path;
-    if (path.length > 0 &&
-        ([path hasPrefix:@"/Library/Fonts/"] ||
-         [path hasPrefix:@"/System/Library/Fonts/Supplemental/"] ||
-         [path isEqualToString:@"/System/Library/Fonts/Supplemental"] ||
-         ([path hasPrefix:@"/Users/"] && [path rangeOfString:@"/Library/Fonts/"].location != NSNotFound))) {
-        return YES;
+    if (path.length > 0) {
+        if ([path hasPrefix:@"/Library/Fonts/"] ||
+            [path isEqualToString:@"/Library/Fonts"] ||
+            ([path hasPrefix:@"/Users/"] && [path rangeOfString:@"/Library/Fonts/"].location != NSNotFound)) {
+            return YES;
+        }
+        if ([path hasPrefix:@"/System/Library/Fonts/Supplemental/"]) {
+            NSString *file = [path substringFromIndex:35];
+            return !pt_is_ios_present_supplemental_font_filename_cstr([file UTF8String]);
+        }
+        if ([path isEqualToString:@"/System/Library/Fonts/Supplemental"]) {
+            return YES;
+        }
+        if ([path hasPrefix:@"/System/Library/Fonts/"] &&
+            ![path hasPrefix:@"/System/Library/Fonts/Core/"] &&
+            ![path hasPrefix:@"/System/Library/Fonts/CoreUI/"] &&
+            ![path hasPrefix:@"/System/Library/Fonts/CoreAddition/"] &&
+            ![path hasPrefix:@"/System/Library/Fonts/Cache/"] &&
+            ![path hasPrefix:@"/System/Library/Fonts/Watch/"]) {
+            NSString *file = [path substringFromIndex:22];
+            if (file.length > 0 && [file rangeOfString:@"/"].location == NSNotFound) {
+                return pt_is_hidden_macos_system_font_filename_cstr([file UTF8String]) ? YES : NO;
+            }
+        }
     }
     NSString *stem = url.URLByDeletingPathExtension.lastPathComponent;
     return ps_is_hidden_desktop_font_name(stem);
@@ -425,13 +547,46 @@ static CTFontRef _Nullable pt_CTFontCreateCopyWithSymbolicTraits(
     return res;
 }
 
+static NSURL * _Nullable ps_rewrite_font_url_to_ios(NSURL * _Nullable url);
+
 static CFArrayRef _Nullable pt_CTFontManagerCopyAvailableFontURLs(void) CF_RETURNS_RETAINED {
     if (&pt_orig_CTFontManagerCopyAvailableFontURLs == NULL) {
         return NULL;
     }
-    return ps_filter_cfarray_if_needed(pt_orig_CTFontManagerCopyAvailableFontURLs(),
-                                       CFURLGetTypeID(), ps_cf_font_url_is_hidden,
-                                       __builtin_return_address(0));
+    const void *caller = __builtin_return_address(0);
+    CFArrayRef arr = ps_filter_cfarray_if_needed(pt_orig_CTFontManagerCopyAvailableFontURLs(),
+                                                 CFURLGetTypeID(), ps_cf_font_url_is_hidden, caller);
+    if (arr != NULL && ps_mi_is_app_bypass_caller(caller)) {
+        @autoreleasepool {
+            CFIndex count = CFArrayGetCount(arr);
+            CFTypeID urlTypeID = CFURLGetTypeID();
+            CFMutableArrayRef rewrittenArr = NULL;
+            for (CFIndex i = 0; i < count; i++) {
+                CFTypeRef item = CFArrayGetValueAtIndex(arr, i);
+                if (item != NULL && CFGetTypeID(item) == urlTypeID) {
+                    NSURL *origURL = (__bridge NSURL *)item;
+                    NSURL *sanURL = ps_rewrite_font_url_to_ios(origURL);
+                    if (sanURL != nil && sanURL != origURL && ![sanURL isEqual:origURL]) {
+                        if (rewrittenArr == NULL) {
+                            rewrittenArr = CFArrayCreateMutableCopy(kCFAllocatorDefault, count, arr);
+                        }
+                        if (rewrittenArr != NULL) {
+                            CFArraySetValueAtIndex(rewrittenArr, i, (__bridge CFURLRef)sanURL);
+                        }
+                    }
+                }
+            }
+            if (rewrittenArr != NULL) {
+                CFArrayRef copy = CFArrayCreateCopy(kCFAllocatorDefault, rewrittenArr);
+                CFRelease(rewrittenArr);
+                if (copy != NULL) {
+                    CFRelease(arr);
+                    arr = copy;
+                }
+            }
+        }
+    }
+    return arr;
 }
 
 static BOOL ps_font_path_is_allowed_system_subdir(NSString *path) {
@@ -450,6 +605,62 @@ static BOOL ps_font_path_is_allowed_system_subdir(NSString *path) {
     return NO;
 }
 
+static NSURL *ps_rewrite_font_url_to_ios(NSURL *url) {
+    if (![url isKindOfClass:[NSURL class]] || ![url isFileURL]) {
+        return url;
+    }
+    NSString *path = url.path;
+    if (path.length == 0) {
+        return url;
+    }
+    if ([path hasPrefix:@"/System/Library/Fonts/Supplemental/"]) {
+        NSString *suffix = [path substringFromIndex:35];
+        if (suffix.length > 0 && [suffix rangeOfString:@"/"].location == NSNotFound &&
+            pt_is_ios_present_supplemental_font_filename_cstr([suffix UTF8String])) {
+            NSURL *rewritten = [NSURL fileURLWithPath:[@"/System/Library/Fonts/Core/" stringByAppendingString:suffix]];
+            if (rewritten != nil) {
+                return rewritten;
+            }
+        }
+    } else if ([path hasPrefix:@"/System/Library/Fonts/"] && !ps_font_path_is_allowed_system_subdir(path)) {
+        NSString *suffix = [path substringFromIndex:22]; // len("/System/Library/Fonts/")
+        if (suffix.length > 0 && [suffix rangeOfString:@"/"].location == NSNotFound) {
+            NSURL *rewritten = [NSURL fileURLWithPath:[@"/System/Library/Fonts/Core/" stringByAppendingString:suffix]];
+            if (rewritten != nil) {
+                return rewritten;
+            }
+        }
+    }
+    NSURL *virt = ps_virtualize_nsurl_for_app(url, YES);
+    return (virt != nil) ? virt : url;
+}
+
+static CFURLRef _Nullable ps_sanitize_cf_font_url(CFURLRef cfUrl, BOOL *outChanged) CF_RETURNS_RETAINED {
+    if (outChanged != NULL) {
+        *outChanged = NO;
+    }
+    if (cfUrl == NULL || CFGetTypeID(cfUrl) != CFURLGetTypeID()) {
+        return cfUrl ? (CFURLRef)CFRetain(cfUrl) : NULL;
+    }
+    @autoreleasepool {
+        NSURL *url = (__bridge NSURL *)cfUrl;
+        if (ps_is_hidden_desktop_font_url(url)) {
+            if (outChanged != NULL) {
+                *outChanged = YES;
+            }
+            return NULL;
+        }
+        NSURL *rewritten = ps_rewrite_font_url_to_ios(url);
+        if (rewritten != nil && rewritten != url && ![rewritten isEqual:url]) {
+            if (outChanged != NULL) {
+                *outChanged = YES;
+            }
+            return (__bridge_retained CFURLRef)rewritten;
+        }
+    }
+    return (CFURLRef)CFRetain(cfUrl);
+}
+
 static CFTypeRef _Nullable pt_CTFontDescriptorCopyAttribute(
     CTFontDescriptorRef descriptor,
     CFStringRef attribute) CF_RETURNS_RETAINED {
@@ -458,33 +669,64 @@ static CFTypeRef _Nullable pt_CTFontDescriptorCopyAttribute(
         return res;
     }
     if (CFEqual(attribute, kCTFontURLAttribute) && CFGetTypeID(res) == CFURLGetTypeID()) {
-        @autoreleasepool {
-            NSURL *url = (__bridge NSURL *)res;
-            if (ps_is_hidden_desktop_font_url(url)) {
-                CFRelease(res);
-                return NULL;
-            }
-            if ([url isFileURL]) {
-                NSString *path = url.path;
-                if ([path hasPrefix:@"/System/Library/Fonts/"] && !ps_font_path_is_allowed_system_subdir(path)) {
-                    NSString *suffix = [path substringFromIndex:22]; // len("/System/Library/Fonts/")
-                    if (suffix.length > 0 && [suffix rangeOfString:@"/"].location == NSNotFound) {
-                        NSURL *rewritten = [NSURL fileURLWithPath:[@"/System/Library/Fonts/Core/" stringByAppendingString:suffix]];
-                        if (rewritten != nil) {
-                            CFRelease(res);
-                            return (__bridge_retained CFTypeRef)rewritten;
-                        }
-                    }
-                }
-                NSURL *virt = ps_virtualize_nsurl_for_app(url, YES);
-                if (virt != nil && virt != url && ![virt isEqual:url]) {
-                    CFRelease(res);
-                    return (__bridge_retained CFTypeRef)virt;
-                }
-            }
-        }
+        BOOL changed = NO;
+        CFURLRef replacement = ps_sanitize_cf_font_url((CFURLRef)res, &changed);
+        CFRelease(res);
+        return replacement;
     }
     return res;
+}
+
+static CFDictionaryRef _Nullable pt_CTFontDescriptorCopyAttributes(CTFontDescriptorRef descriptor) CF_RETURNS_RETAINED {
+    CFDictionaryRef attrs = CTFontDescriptorCopyAttributes(descriptor);
+    if (attrs == NULL || !ps_mi_is_app_bypass_caller(__builtin_return_address(0))) {
+        return attrs;
+    }
+    CFTypeRef urlVal = CFDictionaryGetValue(attrs, kCTFontURLAttribute);
+    if (urlVal != NULL && CFGetTypeID(urlVal) == CFURLGetTypeID()) {
+        BOOL changed = NO;
+        CFURLRef replacement = ps_sanitize_cf_font_url((CFURLRef)urlVal, &changed);
+        if (changed) {
+            CFMutableDictionaryRef m = CFDictionaryCreateMutableCopy(kCFAllocatorDefault, 0, attrs);
+            if (m != NULL) {
+                if (replacement != NULL) {
+                    CFDictionarySetValue(m, kCTFontURLAttribute, replacement);
+                } else {
+                    CFDictionaryRemoveValue(m, kCTFontURLAttribute);
+                }
+                if (replacement != NULL) {
+                    CFRelease(replacement);
+                }
+                CFRelease(attrs);
+                return m;
+            }
+        }
+        if (replacement != NULL) {
+            CFRelease(replacement);
+        }
+    }
+    return attrs;
+}
+
+static CFTypeRef _Nullable pt_CTFontCopyAttribute(CTFontRef font, CFStringRef attribute) CF_RETURNS_RETAINED {
+    CFTypeRef res = CTFontCopyAttribute(font, attribute);
+    if (res == NULL || attribute == NULL || !ps_mi_is_app_bypass_caller(__builtin_return_address(0))) {
+        return res;
+    }
+    if (CFEqual(attribute, kCTFontURLAttribute) && CFGetTypeID(res) == CFURLGetTypeID()) {
+        BOOL changed = NO;
+        CFURLRef replacement = ps_sanitize_cf_font_url((CFURLRef)res, &changed);
+        CFRelease(res);
+        return replacement;
+    }
+    return res;
+}
+
+static CFArrayRef _Nullable pt_CTFontCopyDefaultCascadeListForLanguages(
+    CTFontRef font,
+    CFArrayRef _Nullable languagePrefList) CF_RETURNS_RETAINED {
+    CFArrayRef raw = CTFontCopyDefaultCascadeListForLanguages(font, languagePrefList);
+    return ps_filter_desktop_font_descriptor_cfarray(raw, __builtin_return_address(0));
 }
 
 PT_INTERPOSE(pt_CTFontCreateWithName, CTFontCreateWithName)
@@ -501,6 +743,9 @@ PT_INTERPOSE(pt_CTFontCollectionCreateMatchingFontDescriptorsSortedWithCallback,
 PT_INTERPOSE(pt_CTFontDescriptorCreateMatchingFontDescriptors, CTFontDescriptorCreateMatchingFontDescriptors)
 PT_INTERPOSE(pt_CTFontDescriptorCreateMatchingFontDescriptor, CTFontDescriptorCreateMatchingFontDescriptor)
 PT_INTERPOSE(pt_CTFontDescriptorCopyAttribute, CTFontDescriptorCopyAttribute)
+PT_INTERPOSE(pt_CTFontDescriptorCopyAttributes, CTFontDescriptorCopyAttributes)
+PT_INTERPOSE(pt_CTFontCopyAttribute, CTFontCopyAttribute)
+PT_INTERPOSE(pt_CTFontCopyDefaultCascadeListForLanguages, CTFontCopyDefaultCascadeListForLanguages)
 PT_INTERPOSE(pt_CTFontCreateCopyWithAttributes, CTFontCreateCopyWithAttributes)
 PT_INTERPOSE(pt_CTFontCreateCopyWithSymbolicTraits, CTFontCreateCopyWithSymbolicTraits)
 
@@ -674,24 +919,194 @@ PT_INTERPOSE(pt_JSGlobalContextCreateInGroup, JSGlobalContextCreateInGroup)
                                        position:(NSInteger)position;
 + (id) pm_ps_av_deviceInputWithDevice:(id)device error:(NSError **)outError;
 - (id) pm_ps_av_initWithDevice:(id)device error:(NSError **)outError __attribute__((objc_method_family(init)));
+- (id) pm_ps_ch_initAndReturnError:(NSError **)error __attribute__((objc_method_family(init)));
+- (id) pm_ps_ch_initWithAudioSession:(id)audioSession error:(NSError **)error __attribute__((objc_method_family(init)));
++ (id) pm_ps_gc_currentController;
+@end
+
+typedef struct {
+    int64_t value;
+    int32_t timescale;
+    uint32_t flags;
+    int64_t epoch;
+} ps_mi_cm_time_t;
+
+typedef struct {
+    int32_t width;
+    int32_t height;
+} ps_mi_cm_dims_t;
+
+__attribute__((visibility("hidden")))
+@interface PSVirtualCaptureDeviceState : NSObject {
+@public
+    os_unfair_lock _lock;
+    id _activeFormat;
+    NSInteger _torchMode;
+    float _torchLevel;
+    NSInteger _flashMode;
+    NSInteger _focusMode;
+    CGPoint _focusPOI;
+    NSInteger _autoFocusRangeRestriction;
+    BOOL _smoothAutoFocusEnabled;
+    NSInteger _exposureMode;
+    CGPoint _exposurePOI;
+    NSInteger _whiteBalanceMode;
+    CGFloat _videoZoomFactor;
+    ps_mi_cm_time_t _activeMinDur;
+    ps_mi_cm_time_t _activeMaxDur;
+    BOOL _lowLightBoost;
+    BOOL _subjectAreaChangeMonitoringEnabled;
+}
+@end
+
+@implementation PSVirtualCaptureDeviceState
++ (void)load {
+    pt_register_hidden_class("PSVirtualCaptureDeviceState");
+}
+- (instancetype)init {
+    self = [super init];
+    if (self != nil) {
+        _lock = OS_UNFAIR_LOCK_INIT;
+        _focusMode = 2;
+        _focusPOI = CGPointMake(0.5, 0.5);
+        _exposureMode = 2;
+        _exposurePOI = CGPointMake(0.5, 0.5);
+        _whiteBalanceMode = 2;
+        _videoZoomFactor = 1.0;
+        _activeMinDur = (ps_mi_cm_time_t){ 1, 30, 1, 0 };
+        _activeMaxDur = (ps_mi_cm_time_t){ 1, 30, 1, 0 };
+    }
+    return self;
+}
+@end
+
+__attribute__((visibility("hidden")))
+@interface PSVirtualHapticPlayer : NSObject
+@property (nonatomic, assign) BOOL isMuted;
+@property (nonatomic, assign) BOOL loopEnabled;
+@property (nonatomic, assign) NSTimeInterval loopEnd;
+@property (nonatomic, assign) float playbackRate;
+@property (nonatomic, copy) void (^completionHandler)(NSError * _Nullable error);
+@end
+
+@implementation PSVirtualHapticPlayer
++ (void)load {
+    pt_register_hidden_class("PSVirtualHapticPlayer");
+}
+- (instancetype)init {
+    self = [super init];
+    if (self != nil) {
+        _playbackRate = 1.0f;
+    }
+    return self;
+}
+- (BOOL)startAtTime:(NSTimeInterval)time error:(NSError **)outError {
+    (void)time;
+    if (outError != NULL) *outError = nil;
+    void (^h)(NSError *) = self.completionHandler;
+    if (h != nil && !self.loopEnabled) {
+        void (^hc)(NSError *) = [h copy];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(50 * NSEC_PER_MSEC)),
+                       dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+            hc(nil);
+        });
+    }
+    return YES;
+}
+- (BOOL)stopAtTime:(NSTimeInterval)time error:(NSError **)outError {
+    (void)time;
+    if (outError != NULL) *outError = nil;
+    return YES;
+}
+- (BOOL)cancelAndReturnError:(NSError **)outError {
+    if (outError != NULL) *outError = nil;
+    return YES;
+}
+- (BOOL)sendParameters:(id)parameters atTime:(NSTimeInterval)time error:(NSError **)outError {
+    (void)parameters; (void)time;
+    if (outError != NULL) *outError = nil;
+    return YES;
+}
+- (BOOL)scheduleParameterCurve:(id)parameterCurve atTime:(NSTimeInterval)time error:(NSError **)outError {
+    (void)parameterCurve; (void)time;
+    if (outError != NULL) *outError = nil;
+    return YES;
+}
+- (BOOL)pauseAtTime:(NSTimeInterval)time error:(NSError **)outError {
+    (void)time;
+    if (outError != NULL) *outError = nil;
+    return YES;
+}
+- (BOOL)resumeAtTime:(NSTimeInterval)time error:(NSError **)outError {
+    (void)time;
+    if (outError != NULL) *outError = nil;
+    return YES;
+}
+- (BOOL)seekToOffset:(NSTimeInterval)offsetTime error:(NSError **)outError {
+    (void)offsetTime;
+    if (outError != NULL) *outError = nil;
+    return YES;
+}
+@end
+
+static const char kPSCHEngineStateKey = 0;
+__attribute__((visibility("hidden")))
+@interface PSVirtualHapticEngineState : NSObject {
+@public
+    os_unfair_lock _lock;
+    BOOL _running;
+    BOOL _playsHapticsOnly;
+    BOOL _playsAudioOnly;
+    BOOL _isMutedForAudio;
+    BOOL _isMutedForHaptics;
+    BOOL _isAutoShutdownEnabled;
+    void (^_stoppedHandler)(NSInteger reason);
+    void (^_resetHandler)(void);
+    NSUInteger _nextResourceID;
+}
+@end
+
+@implementation PSVirtualHapticEngineState
++ (void)load {
+    pt_register_hidden_class("PSVirtualHapticEngineState");
+}
+- (instancetype)init {
+    self = [super init];
+    if (self != nil) {
+        _lock = OS_UNFAIR_LOCK_INIT;
+        _nextResourceID = 1U;
+    }
+    return self;
+}
 @end
 
 @implementation PSSwizzleHooks (PlayShadowMediaInput)
+
+static void ps_virtual_root_dealloc(__unsafe_unretained id self, SEL _cmd) {
+    struct objc_super sup = { self, [NSObject class] };
+    ((void (*)(struct objc_super *, SEL))objc_msgSendSuper)(&sup, _cmd);
+}
+
+static NSString *ps_mi_virtual_description(id self, SEL _cmd) {
+    (void)_cmd;
+    Class realCls = [self class];
+    return [NSString stringWithFormat:@"<%@: %p>",
+            NSStringFromClass(realCls != Nil ? realCls : [self superclass]),
+            (__bridge const void *)self];
+}
 
 static BOOL ps_should_degrade_devicecheck_for_compat(BOOL checkAppAttestEntitlement) {
     if (!pt_compat_is_enabled()) {
         return NO;
     }
-    if (checkAppAttestEntitlement &&
-        pt_compat_process_has_live_entitlement(CFSTR("com.apple.developer.devicecheck.appattest-environment"))) {
-        return NO;
-    }
-    if (!checkAppAttestEntitlement &&
+    BOOL hasAppAndTeam =
         pt_compat_process_has_live_entitlement(CFSTR("com.apple.developer.team-identifier")) &&
-        pt_compat_process_has_live_entitlement(CFSTR("application-identifier"))) {
-        return NO;
+        pt_compat_process_has_live_entitlement(CFSTR("application-identifier"));
+    if (checkAppAttestEntitlement) {
+        return !(hasAppAndTeam &&
+                 pt_compat_process_has_live_entitlement(CFSTR("com.apple.developer.devicecheck.appattest-environment")));
     }
-    return YES;
+    return !hasAppAndTeam;
 }
 
 static NSError *ps_make_devicecheck_unsupported_error(void) {
@@ -723,12 +1138,16 @@ static BOOL ps_dc_should_reject_caller(BOOL checkAppAttestEntitlement, const voi
 
 - (BOOL) pm_ps_appAttest_isSupported {
     const void *caller = __builtin_return_address(0);
-    if (ps_mi_is_app_bypass_caller(caller)) {
-        return !pt_is_compat13_7_active();
-    }
-    if (ps_should_degrade_devicecheck_for_compat(YES) &&
-        !ps_is_effective_system_or_playtools_caller(caller)) {
-        return NO;
+    if (!ps_is_effective_system_or_playtools_caller(caller)) {
+        if (pt_is_compat13_7_active()) {
+            return NO;
+        }
+        if (pt_is_bypass_enabled()) {
+            return YES;
+        }
+        if (ps_should_degrade_devicecheck_for_compat(YES)) {
+            return NO;
+        }
     }
     return [self pm_ps_appAttest_isSupported];
 }
@@ -1040,10 +1459,58 @@ static BOOL ps_avau_component_is_hidden(id comp) {
     return [self pm_ps_avau_componentsPassingTest:testHandler];
 }
 
+static _Atomic BOOL s_audio_speaker_override = NO;
+
+static BOOL ps_audio_session_uses_receiver_profile(void) {
+    if (!ps_is_iphone_device_model() ||
+        atomic_load_explicit(&s_audio_speaker_override, memory_order_acquire)) {
+        return NO;
+    }
+    Class avCls = objc_getClass("AVAudioSession");
+    if (avCls == Nil) {
+        return NO;
+    }
+    id session = [avCls sharedInstance];
+    if (session == nil) {
+        return NO;
+    }
+    SEL catSel = sel_registerName("category");
+    if (![session respondsToSelector:catSel]) {
+        return NO;
+    }
+    NSString *cat = ((NSString *(*)(id, SEL))objc_msgSend)(session, catSel);
+    if (![cat isKindOfClass:[NSString class]] ||
+        [cat rangeOfString:@"PlayAndRecord"].location == NSNotFound) {
+        return NO;
+    }
+    SEL optsSel = sel_registerName("categoryOptions");
+    if ([session respondsToSelector:optsSel]) {
+        NSUInteger opts = ((NSUInteger (*)(id, SEL))objc_msgSend)(session, optsSel);
+        if ((opts & 0x8U) != 0U) { // AVAudioSessionCategoryOptionDefaultToSpeaker
+            return NO;
+        }
+    }
+    SEL modeSel = sel_registerName("mode");
+    if ([session respondsToSelector:modeSel]) {
+        NSString *mode = ((NSString *(*)(id, SEL))objc_msgSend)(session, modeSel);
+        if ([mode isKindOfClass:[NSString class]] &&
+            ([mode rangeOfString:@"VideoChat"].location != NSNotFound ||
+             [mode rangeOfString:@"VideoRecording"].location != NSNotFound ||
+             [mode rangeOfString:@"GameChat"].location != NSNotFound)) {
+            return NO;
+        }
+    }
+    return YES;
+}
+
 - (NSString *) pm_ps_portType {
     NSString *orig = [self pm_ps_portType];
     if (orig.length > 0 && ps_mi_is_app_bypass_caller(__builtin_return_address(0))) {
-        return ps_sanitize_audio_port_type(self, orig);
+        NSString *san = ps_sanitize_audio_port_type(self, orig);
+        if ([san isEqualToString:@"Speaker"] && ps_audio_session_uses_receiver_profile()) {
+            return @"Receiver";
+        }
+        return san;
     }
     return orig;
 }
@@ -1051,7 +1518,11 @@ static BOOL ps_avau_component_is_hidden(id comp) {
 - (NSString *) pm_ps_portName {
     NSString *orig = [self pm_ps_portName];
     if (orig.length > 0 && ps_mi_is_app_bypass_caller(__builtin_return_address(0))) {
-        return ps_sanitize_audio_port_string(orig, ps_audio_port_type(self), NO);
+        NSString *sanType = ps_audio_port_type(self);
+        if ([sanType isEqualToString:@"Speaker"] && ps_audio_session_uses_receiver_profile()) {
+            return @"Receiver";
+        }
+        return ps_sanitize_audio_port_string(orig, sanType, NO);
     }
     return orig;
 }
@@ -1059,7 +1530,11 @@ static BOOL ps_avau_component_is_hidden(id comp) {
 - (NSString *) pm_ps_UID {
     NSString *orig = [self pm_ps_UID];
     if (orig.length > 0 && ps_mi_is_app_bypass_caller(__builtin_return_address(0))) {
-        return ps_sanitize_audio_port_string(orig, ps_audio_port_type(self), YES);
+        NSString *sanType = ps_audio_port_type(self);
+        if ([sanType isEqualToString:@"Speaker"] && ps_audio_session_uses_receiver_profile()) {
+            return @"Built-In Receiver";
+        }
+        return ps_sanitize_audio_port_string(orig, sanType, YES);
     }
     return orig;
 }
@@ -1088,18 +1563,124 @@ static NSString *ps_sanitize_audio_description_text(NSString *desc) {
     if (origDesc.length > 0 && ps_mi_is_app_bypass_caller(__builtin_return_address(0))) {
         NSString *rawType = ps_audio_port_type_raw(self);
         NSString *sanitizedType = ps_sanitize_audio_port_type(self, rawType);
+        if ([sanitizedType isEqualToString:@"Speaker"] && ps_audio_session_uses_receiver_profile()) {
+            sanitizedType = @"Receiver";
+        }
         NSString *res = ps_replace_if_changed(origDesc, rawType, sanitizedType);
         if (atomic_load_explicit(&s_audio_port_name_swizzled, memory_order_acquire)) {
             NSString *realName = [self pm_ps_portName];
-            res = ps_replace_if_changed(res, realName, ps_sanitize_audio_port_string(realName, sanitizedType, NO));
+            NSString *sanName = [sanitizedType isEqualToString:@"Receiver"]
+                ? @"Receiver"
+                : ps_sanitize_audio_port_string(realName, sanitizedType, NO);
+            res = ps_replace_if_changed(res, realName, sanName);
         }
         if (atomic_load_explicit(&s_audio_port_uid_swizzled, memory_order_acquire)) {
             NSString *realUID = [self pm_ps_UID];
-            res = ps_replace_if_changed(res, realUID, ps_sanitize_audio_port_string(realUID, sanitizedType, YES));
+            NSString *sanUID = [sanitizedType isEqualToString:@"Receiver"]
+                ? @"Built-In Receiver"
+                : ps_sanitize_audio_port_string(realUID, sanitizedType, YES);
+            res = ps_replace_if_changed(res, realUID, sanUID);
         }
         return ps_sanitize_audio_description_text(res);
     }
     return origDesc;
+}
+
+- (NSString *) pm_ps_audio_ch_owningPortUID {
+    NSString *orig = [self pm_ps_audio_ch_owningPortUID];
+    if (orig.length > 0 && ps_mi_is_app_bypass_caller(__builtin_return_address(0))) {
+        NSString *san = ps_sanitize_audio_port_string(orig, nil, YES);
+        if ([san isEqualToString:@"Speaker"] && ps_audio_session_uses_receiver_profile()) {
+            return @"Built-In Receiver";
+        }
+        return san;
+    }
+    return orig;
+}
+
+- (NSString *) pm_ps_audio_ch_channelName {
+    NSString *orig = [self pm_ps_audio_ch_channelName];
+    if (orig.length > 0 && ps_mi_is_app_bypass_caller(__builtin_return_address(0))) {
+        if ([orig caseInsensitiveCompare:@"Left"] == NSOrderedSame ||
+            [orig caseInsensitiveCompare:@"Right"] == NSOrderedSame) {
+            return orig;
+        }
+        return ps_sanitize_audio_description_text(orig);
+    }
+    return orig;
+}
+
+- (NSString *) pm_ps_audio_ch_description {
+    NSString *orig = [self pm_ps_audio_ch_description];
+    if (orig.length > 0 && ps_mi_is_app_bypass_caller(__builtin_return_address(0))) {
+        return ps_sanitize_audio_description_text(orig);
+    }
+    return orig;
+}
+
+- (BOOL) pm_ps_avsession_overrideOutputAudioPort:(NSUInteger)portOverride error:(NSError **)outError {
+    BOOL ok = [self pm_ps_avsession_overrideOutputAudioPort:portOverride error:outError];
+    if (!ps_mi_is_app_bypass_caller(__builtin_return_address(0))) {
+        return ok;
+    }
+    if (ok) {
+        atomic_store_explicit(&s_audio_speaker_override, (portOverride == 0x73706B72U /* 'spkr' */), memory_order_release);
+        return YES;
+    }
+    if (ps_is_iphone_device_model() &&
+        (portOverride == 0x73706B72U || portOverride == 0U)) {
+        atomic_store_explicit(&s_audio_speaker_override, (portOverride == 0x73706B72U), memory_order_release);
+        if (outError != NULL) {
+            *outError = nil;
+        }
+        return YES;
+    }
+    return NO;
+}
+
+- (BOOL) pm_ps_avsession_setCategory:(NSString *)category error:(NSError **)outError {
+    atomic_store_explicit(&s_audio_speaker_override, NO, memory_order_release);
+    return [self pm_ps_avsession_setCategory:category error:outError];
+}
+
+- (BOOL) pm_ps_avsession_setCategory:(NSString *)category withOptions:(NSUInteger)options error:(NSError **)outError {
+    atomic_store_explicit(&s_audio_speaker_override, NO, memory_order_release);
+    return [self pm_ps_avsession_setCategory:category withOptions:options error:outError];
+}
+
+- (BOOL) pm_ps_avsession_setCategory:(NSString *)category
+                                mode:(NSString *)mode
+                             options:(NSUInteger)options
+                               error:(NSError **)outError {
+    atomic_store_explicit(&s_audio_speaker_override, NO, memory_order_release);
+    return [self pm_ps_avsession_setCategory:category mode:mode options:options error:outError];
+}
+
+- (double) pm_ps_avsession_sampleRate {
+    double orig = [self pm_ps_avsession_sampleRate];
+    if (!ps_mi_is_app_bypass_caller(__builtin_return_address(0))) {
+        return orig;
+    }
+    if (!isfinite(orig) || orig <= 0.0) {
+        return 48000.0;
+    }
+    if (orig > 48000.0) {
+        SEL routeSel = sel_registerName("currentRoute");
+        if ([self respondsToSelector:routeSel]) {
+            id route = ((id (*)(id, SEL))objc_msgSend)(self, routeSel);
+            SEL outsSel = sel_registerName("outputs");
+            if (route != nil && [route respondsToSelector:outsSel]) {
+                NSArray *outs = ((NSArray *(*)(id, SEL))objc_msgSend)(route, outsSel);
+                id firstOut = outs.firstObject;
+                NSString *t = ps_audio_port_type(firstOut);
+                if ([t isEqualToString:@"Speaker"] || [t isEqualToString:@"Receiver"] ||
+                    [t isEqualToString:@"MicrophoneBuiltIn"]) {
+                    return 48000.0;
+                }
+            }
+        }
+    }
+    return orig;
 }
 
 typedef enum {
@@ -1188,8 +1769,152 @@ static void ps_swizzle_capture_format_class(Class cls) {
 }
 
 static const char kPSVirtualCamPosKey = 0;
+static const char kPSVirtualCamStateKey = 0;
 static const char kPSAVDiscoveryCriteriaKey = 0;
 static Class s_virtual_capture_device_cls = Nil;
+static Class s_virtual_fps_range_cls = Nil;
+static Class s_virtual_device_format_cls = Nil;
+
+static os_unfair_lock s_ps_mi_lazy_state_lock = OS_UNFAIR_LOCK_INIT;
+
+static PSVirtualCaptureDeviceState *ps_vcam_dev_state(id self) {
+    PSVirtualCaptureDeviceState *st = objc_getAssociatedObject(self, &kPSVirtualCamStateKey);
+    if (st == nil && self != nil) {
+        PSVirtualCaptureDeviceState *fresh = [[PSVirtualCaptureDeviceState alloc] init];
+        os_unfair_lock_lock(&s_ps_mi_lazy_state_lock);
+        st = objc_getAssociatedObject(self, &kPSVirtualCamStateKey);
+        if (st == nil) {
+            st = fresh;
+            objc_setAssociatedObject(self, &kPSVirtualCamStateKey, st, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        os_unfair_lock_unlock(&s_ps_mi_lazy_state_lock);
+    }
+    return st;
+}
+
+static void *ps_vcam_shared_format_desc(void) {
+    static void *s_desc = NULL;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        typedef int32_t (*pt_cm_vfmt_create_fn)(CFAllocatorRef, uint32_t, int32_t, int32_t, CFDictionaryRef, void **);
+        pt_cm_vfmt_create_fn createFn = (pt_cm_vfmt_create_fn)dlsym(RTLD_DEFAULT, "CMVideoFormatDescriptionCreate");
+        if (createFn != NULL) {
+            void *desc = NULL;
+            if (createFn(kCFAllocatorDefault, 0x34323076U /* '420v' */, 1280, 720, NULL, &desc) == 0) {
+                s_desc = desc;
+            }
+        }
+    });
+    return s_desc;
+}
+
+static Class ps_vcam_fps_range_class_synth(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        Class baseCls = objc_getClass("AVFrameRateRange");
+        if (baseCls == Nil) return;
+        Class cls = objc_allocateClassPair(baseCls, "PSVirtualFrameRateRange", 0);
+        if (cls == Nil) {
+            s_virtual_fps_range_cls = objc_getClass("PSVirtualFrameRateRange");
+            if (s_virtual_fps_range_cls != Nil) pt_register_hidden_runtime_class_ptr(s_virtual_fps_range_cls);
+            return;
+        }
+        IMP initIMP = class_getMethodImplementation([NSObject class], @selector(init));
+        if (initIMP != NULL) class_addMethod(cls, @selector(init), initIMP, "@@:");
+        class_addMethod(cls, sel_registerName("dealloc"), (IMP)ps_virtual_root_dealloc, "v@:");
+        double (^minFps)(id) = ^double(id _s) { (void)_s; return 5.0; };
+        double (^maxFps)(id) = ^double(id _s) { (void)_s; return 30.0; };
+        ps_mi_cm_time_t (^minDur)(id) = ^ps_mi_cm_time_t(id _s) { (void)_s; return (ps_mi_cm_time_t){ 1, 30, 1, 0 }; };
+        ps_mi_cm_time_t (^maxDur)(id) = ^ps_mi_cm_time_t(id _s) { (void)_s; return (ps_mi_cm_time_t){ 1, 5, 1, 0 }; };
+        Class (^retCls)(id) = ^Class(id _s) { (void)_s; return objc_getClass("AVFrameRateRange") ?: [NSObject class]; };
+        class_addMethod(cls, sel_registerName("class"), imp_implementationWithBlock(retCls), "#@:");
+        class_addMethod(cls, sel_registerName("description"), (IMP)ps_mi_virtual_description, "@@:");
+        class_addMethod(cls, sel_registerName("debugDescription"), (IMP)ps_mi_virtual_description, "@@:");
+        class_addMethod(cls, sel_registerName("minFrameRate"), imp_implementationWithBlock(minFps), "d@:");
+        class_addMethod(cls, sel_registerName("maxFrameRate"), imp_implementationWithBlock(maxFps), "d@:");
+        class_addMethod(cls, sel_registerName("minFrameDuration"), imp_implementationWithBlock(minDur), "{?=qiIq}@:");
+        class_addMethod(cls, sel_registerName("maxFrameDuration"), imp_implementationWithBlock(maxDur), "{?=qiIq}@:");
+        objc_registerClassPair(cls);
+        pt_register_hidden_class("PSVirtualFrameRateRange");
+        pt_register_hidden_runtime_class_ptr(cls);
+        s_virtual_fps_range_cls = cls;
+    });
+    return s_virtual_fps_range_cls;
+}
+
+static id ps_vcam_shared_fps_range(void) {
+    static id s_range = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        Class cls = ps_vcam_fps_range_class_synth();
+        if (cls != Nil) s_range = [[cls alloc] init];
+    });
+    return s_range;
+}
+
+static Class ps_vcam_device_format_class_synth(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        Class baseCls = objc_getClass("AVCaptureDeviceFormat");
+        if (baseCls == Nil) return;
+        Class cls = objc_allocateClassPair(baseCls, "PSVirtualCaptureDeviceFormat", 0);
+        if (cls == Nil) {
+            s_virtual_device_format_cls = objc_getClass("PSVirtualCaptureDeviceFormat");
+            if (s_virtual_device_format_cls != Nil) pt_register_hidden_runtime_class_ptr(s_virtual_device_format_cls);
+            return;
+        }
+        IMP initIMP = class_getMethodImplementation([NSObject class], @selector(init));
+        if (initIMP != NULL) class_addMethod(cls, @selector(init), initIMP, "@@:");
+        class_addMethod(cls, sel_registerName("dealloc"), (IMP)ps_virtual_root_dealloc, "v@:");
+        Class (^retCls)(id) = ^Class(id _s) { (void)_s; return objc_getClass("AVCaptureDeviceFormat") ?: [NSObject class]; };
+        NSString *(^mediaType)(id) = ^NSString *(id _s) { (void)_s; return @"vide"; };
+        void *(^fmtDesc)(id) = ^void *(id _s) { (void)_s; return ps_vcam_shared_format_desc(); };
+        NSArray *(^fpsRanges)(id) = ^NSArray *(id _s) {
+            (void)_s;
+            id r = ps_vcam_shared_fps_range();
+            return r ? @[r] : @[];
+        };
+        CGFloat (^maxZoom)(id) = ^CGFloat(id _s) { (void)_s; return 4.0; };
+        CGFloat (^upscale)(id) = ^CGFloat(id _s) { (void)_s; return 1.0; };
+        float (^fov)(id) = ^float(id _s) { (void)_s; return 63.0f; };
+        BOOL (^retNO)(id) = ^BOOL(id _s) { (void)_s; return NO; };
+        BOOL (^stabSupp)(id, NSInteger) = ^BOOL(id _s, NSInteger mode) { (void)_s; return mode == 0; };
+        ps_mi_cm_dims_t (^stillDims)(id) = ^ps_mi_cm_dims_t(id _s) { (void)_s; return (ps_mi_cm_dims_t){ 1280, 720 }; };
+        NSArray *(^colorSpaces)(id) = ^NSArray *(id _s) { (void)_s; return @[ @(0) ]; };
+        void *(^retNullPtr)(id) = ^void *(id _s) { (void)_s; return NULL; };
+
+        class_addMethod(cls, sel_registerName("class"), imp_implementationWithBlock(retCls), "#@:");
+        class_addMethod(cls, sel_registerName("description"), (IMP)ps_mi_virtual_description, "@@:");
+        class_addMethod(cls, sel_registerName("debugDescription"), (IMP)ps_mi_virtual_description, "@@:");
+        class_addMethod(cls, sel_registerName("figCaptureSourceVideoFormat"), imp_implementationWithBlock(retNullPtr), "^v@:");
+        class_addMethod(cls, sel_registerName("mediaType"), imp_implementationWithBlock(mediaType), "@@:");
+        class_addMethod(cls, sel_registerName("formatDescription"), imp_implementationWithBlock(fmtDesc), "^{opaqueCMFormatDescription=}@:");
+        class_addMethod(cls, sel_registerName("videoSupportedFrameRateRanges"), imp_implementationWithBlock(fpsRanges), "@@:");
+        class_addMethod(cls, sel_registerName("videoMaxZoomFactor"), imp_implementationWithBlock(maxZoom), "d@:");
+        class_addMethod(cls, sel_registerName("videoZoomFactorUpscaleThreshold"), imp_implementationWithBlock(upscale), "d@:");
+        class_addMethod(cls, sel_registerName("videoFieldOfView"), imp_implementationWithBlock(fov), "f@:");
+        class_addMethod(cls, sel_registerName("isVideoBinned"), imp_implementationWithBlock(retNO), "B@:");
+        class_addMethod(cls, sel_registerName("isVideoStabilizationModeSupported:"), imp_implementationWithBlock(stabSupp), "B@:q");
+        class_addMethod(cls, sel_registerName("isVideoHDRSupported"), imp_implementationWithBlock(retNO), "B@:");
+        class_addMethod(cls, sel_registerName("highResolutionStillImageDimensions"), imp_implementationWithBlock(stillDims), "{?=ii}@:");
+        class_addMethod(cls, sel_registerName("supportedColorSpaces"), imp_implementationWithBlock(colorSpaces), "@@:");
+        objc_registerClassPair(cls);
+        pt_register_hidden_class("PSVirtualCaptureDeviceFormat");
+        pt_register_hidden_runtime_class_ptr(cls);
+        s_virtual_device_format_cls = cls;
+    });
+    return s_virtual_device_format_cls;
+}
+
+static id ps_vcam_shared_device_format(void) {
+    static id s_fmt = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        Class cls = ps_vcam_device_format_class_synth();
+        if (cls != Nil) s_fmt = [[cls alloc] init];
+    });
+    return s_fmt;
+}
 
 static NSInteger ps_vcam_position(id self, SEL _cmd) {
     (void)_cmd;
@@ -1246,11 +1971,6 @@ static BOOL ps_vcam_return_no(id self, SEL _cmd) {
     return NO;
 }
 
-static BOOL ps_vcam_return_no_arg1(id self, SEL _cmd, NSInteger arg) {
-    (void)self; (void)_cmd; (void)arg;
-    return NO;
-}
-
 static BOOL ps_vcam_hasFlashOrTorch(id self, SEL _cmd) {
     (void)_cmd;
     return (ps_vcam_position(self, NULL) == 1);
@@ -1263,12 +1983,28 @@ static int32_t ps_vcam_transportType(id self, SEL _cmd) {
 
 static NSArray *ps_vcam_formats(id self, SEL _cmd) {
     (void)self; (void)_cmd;
-    return @[];
+    id fmt = ps_vcam_shared_device_format();
+    return fmt ? @[fmt] : @[];
 }
 
-static id ps_vcam_nil_getter(id self, SEL _cmd) {
-    (void)self; (void)_cmd;
-    return nil;
+static id ps_vcam_activeFormat(id self, SEL _cmd) {
+    (void)_cmd;
+    PSVirtualCaptureDeviceState *st = ps_vcam_dev_state(self);
+    os_unfair_lock_lock(&st->_lock);
+    id f = st->_activeFormat;
+    os_unfair_lock_unlock(&st->_lock);
+    return f ?: ps_vcam_shared_device_format();
+}
+
+static void ps_vcam_setActiveFormat(id self, SEL _cmd, id fmt) {
+    (void)_cmd;
+    if (fmt == nil) return;
+    PSVirtualCaptureDeviceState *st = ps_vcam_dev_state(self);
+    os_unfair_lock_lock(&st->_lock);
+    id oldFmt = st->_activeFormat;
+    st->_activeFormat = fmt;
+    os_unfair_lock_unlock(&st->_lock);
+    (void)oldFmt;
 }
 
 static BOOL ps_vcam_supports_preset(id self, SEL _cmd, id preset) {
@@ -1299,6 +2035,276 @@ static void ps_vcam_unlockForConfiguration(id self, SEL _cmd) {
 static CGFloat ps_vcam_zoom_one(id self, SEL _cmd) {
     (void)self; (void)_cmd;
     return (CGFloat)1.0;
+}
+
+static CGFloat ps_vcam_zoom_max(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+    return (CGFloat)4.0;
+}
+
+static CGFloat ps_vcam_get_zoom(id self, SEL _cmd) {
+    (void)_cmd;
+    PSVirtualCaptureDeviceState *st = ps_vcam_dev_state(self);
+    os_unfair_lock_lock(&st->_lock);
+    CGFloat z = st->_videoZoomFactor;
+    os_unfair_lock_unlock(&st->_lock);
+    return z;
+}
+
+static void ps_vcam_set_zoom(id self, SEL _cmd, CGFloat z) {
+    (void)_cmd;
+    if (!isfinite(z) || z < 1.0) z = 1.0;
+    if (z > 4.0) z = 4.0;
+    PSVirtualCaptureDeviceState *st = ps_vcam_dev_state(self);
+    os_unfair_lock_lock(&st->_lock);
+    st->_videoZoomFactor = z;
+    os_unfair_lock_unlock(&st->_lock);
+}
+
+static void ps_vcam_ramp_zoom(id self, SEL _cmd, CGFloat z, float rate) {
+    (void)rate;
+    ps_vcam_set_zoom(self, _cmd, z);
+}
+
+static void ps_vcam_void_noop(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+}
+
+static BOOL ps_vcam_bool_yes(id self, SEL _cmd) {
+    (void)self; (void)_cmd;
+    return YES;
+}
+
+static float ps_vcam_bias_min(id self, SEL _cmd) { (void)self; (void)_cmd; return -8.0f; }
+static float ps_vcam_bias_max(id self, SEL _cmd) { (void)self; (void)_cmd; return 8.0f; }
+static float ps_vcam_bias_zero(id self, SEL _cmd) { (void)self; (void)_cmd; return 0.0f; }
+
+static BOOL ps_vcam_mode_0_to_2_supp(id self, SEL _cmd, NSInteger mode) {
+    (void)self; (void)_cmd;
+    return (mode >= 0 && mode <= 2);
+}
+
+static BOOL ps_vcam_torch_mode_supp(id self, SEL _cmd, NSInteger mode) {
+    (void)_cmd;
+    return (mode == 0 || (ps_vcam_position(self, NULL) == 1 && mode >= 0 && mode <= 2));
+}
+
+static NSInteger ps_vcam_get_torch_mode(id self, SEL _cmd) {
+    (void)_cmd;
+    PSVirtualCaptureDeviceState *st = ps_vcam_dev_state(self);
+    os_unfair_lock_lock(&st->_lock);
+    NSInteger m = st->_torchMode;
+    os_unfair_lock_unlock(&st->_lock);
+    return m;
+}
+static void ps_vcam_set_torch_mode(id self, SEL _cmd, NSInteger mode) {
+    (void)_cmd;
+    PSVirtualCaptureDeviceState *st = ps_vcam_dev_state(self);
+    os_unfair_lock_lock(&st->_lock);
+    st->_torchMode = mode;
+    st->_torchLevel = (mode == 1) ? 1.0f : 0.0f;
+    os_unfair_lock_unlock(&st->_lock);
+}
+static BOOL ps_vcam_is_torch_active(id self, SEL _cmd) {
+    return ps_vcam_get_torch_mode(self, _cmd) == 1;
+}
+static float ps_vcam_get_torch_level(id self, SEL _cmd) {
+    (void)_cmd;
+    PSVirtualCaptureDeviceState *st = ps_vcam_dev_state(self);
+    os_unfair_lock_lock(&st->_lock);
+    float l = st->_torchLevel;
+    os_unfair_lock_unlock(&st->_lock);
+    return l;
+}
+static BOOL ps_vcam_set_torch_level(id self, SEL _cmd, float level, NSError **outErr) {
+    (void)_cmd;
+    PSVirtualCaptureDeviceState *st = ps_vcam_dev_state(self);
+    os_unfair_lock_lock(&st->_lock);
+    st->_torchMode = (level > 0.0f) ? 1 : 0;
+    st->_torchLevel = (level < 0.0f) ? 0.0f : (level > 1.0f ? 1.0f : level);
+    os_unfair_lock_unlock(&st->_lock);
+    if (outErr != NULL) *outErr = nil;
+    return YES;
+}
+static NSInteger ps_vcam_get_flash_mode(id self, SEL _cmd) {
+    (void)_cmd;
+    PSVirtualCaptureDeviceState *st = ps_vcam_dev_state(self);
+    os_unfair_lock_lock(&st->_lock);
+    NSInteger m = st->_flashMode;
+    os_unfair_lock_unlock(&st->_lock);
+    return m;
+}
+static void ps_vcam_set_flash_mode(id self, SEL _cmd, NSInteger mode) {
+    (void)_cmd;
+    PSVirtualCaptureDeviceState *st = ps_vcam_dev_state(self);
+    os_unfair_lock_lock(&st->_lock);
+    st->_flashMode = mode;
+    os_unfair_lock_unlock(&st->_lock);
+}
+static NSInteger ps_vcam_get_focus_mode(id self, SEL _cmd) {
+    (void)_cmd;
+    PSVirtualCaptureDeviceState *st = ps_vcam_dev_state(self);
+    os_unfair_lock_lock(&st->_lock);
+    NSInteger m = st->_focusMode;
+    os_unfair_lock_unlock(&st->_lock);
+    return m;
+}
+static void ps_vcam_set_focus_mode(id self, SEL _cmd, NSInteger mode) {
+    (void)_cmd;
+    PSVirtualCaptureDeviceState *st = ps_vcam_dev_state(self);
+    os_unfair_lock_lock(&st->_lock);
+    st->_focusMode = mode;
+    os_unfair_lock_unlock(&st->_lock);
+}
+static CGPoint ps_vcam_get_focus_poi(id self, SEL _cmd) {
+    (void)_cmd;
+    PSVirtualCaptureDeviceState *st = ps_vcam_dev_state(self);
+    os_unfair_lock_lock(&st->_lock);
+    CGPoint p = st->_focusPOI;
+    os_unfair_lock_unlock(&st->_lock);
+    return p;
+}
+static void ps_vcam_set_focus_poi(id self, SEL _cmd, CGPoint p) {
+    (void)_cmd;
+    PSVirtualCaptureDeviceState *st = ps_vcam_dev_state(self);
+    os_unfair_lock_lock(&st->_lock);
+    st->_focusPOI = p;
+    os_unfair_lock_unlock(&st->_lock);
+}
+static NSInteger ps_vcam_get_af_range(id self, SEL _cmd) {
+    (void)_cmd;
+    PSVirtualCaptureDeviceState *st = ps_vcam_dev_state(self);
+    os_unfair_lock_lock(&st->_lock);
+    NSInteger r = st->_autoFocusRangeRestriction;
+    os_unfair_lock_unlock(&st->_lock);
+    return r;
+}
+static void ps_vcam_set_af_range(id self, SEL _cmd, NSInteger r) {
+    (void)_cmd;
+    PSVirtualCaptureDeviceState *st = ps_vcam_dev_state(self);
+    os_unfair_lock_lock(&st->_lock);
+    st->_autoFocusRangeRestriction = r;
+    os_unfair_lock_unlock(&st->_lock);
+}
+static BOOL ps_vcam_get_smooth_af(id self, SEL _cmd) {
+    (void)_cmd;
+    PSVirtualCaptureDeviceState *st = ps_vcam_dev_state(self);
+    os_unfair_lock_lock(&st->_lock);
+    BOOL b = st->_smoothAutoFocusEnabled;
+    os_unfair_lock_unlock(&st->_lock);
+    return b;
+}
+static void ps_vcam_set_smooth_af(id self, SEL _cmd, BOOL b) {
+    (void)_cmd;
+    PSVirtualCaptureDeviceState *st = ps_vcam_dev_state(self);
+    os_unfair_lock_lock(&st->_lock);
+    st->_smoothAutoFocusEnabled = b;
+    os_unfair_lock_unlock(&st->_lock);
+}
+static NSInteger ps_vcam_get_exp_mode(id self, SEL _cmd) {
+    (void)_cmd;
+    PSVirtualCaptureDeviceState *st = ps_vcam_dev_state(self);
+    os_unfair_lock_lock(&st->_lock);
+    NSInteger m = st->_exposureMode;
+    os_unfair_lock_unlock(&st->_lock);
+    return m;
+}
+static void ps_vcam_set_exp_mode(id self, SEL _cmd, NSInteger m) {
+    (void)_cmd;
+    PSVirtualCaptureDeviceState *st = ps_vcam_dev_state(self);
+    os_unfair_lock_lock(&st->_lock);
+    st->_exposureMode = m;
+    os_unfair_lock_unlock(&st->_lock);
+}
+static CGPoint ps_vcam_get_exp_poi(id self, SEL _cmd) {
+    (void)_cmd;
+    PSVirtualCaptureDeviceState *st = ps_vcam_dev_state(self);
+    os_unfair_lock_lock(&st->_lock);
+    CGPoint p = st->_exposurePOI;
+    os_unfair_lock_unlock(&st->_lock);
+    return p;
+}
+static void ps_vcam_set_exp_poi(id self, SEL _cmd, CGPoint p) {
+    (void)_cmd;
+    PSVirtualCaptureDeviceState *st = ps_vcam_dev_state(self);
+    os_unfair_lock_lock(&st->_lock);
+    st->_exposurePOI = p;
+    os_unfair_lock_unlock(&st->_lock);
+}
+static NSInteger ps_vcam_get_wb_mode(id self, SEL _cmd) {
+    (void)_cmd;
+    PSVirtualCaptureDeviceState *st = ps_vcam_dev_state(self);
+    os_unfair_lock_lock(&st->_lock);
+    NSInteger m = st->_whiteBalanceMode;
+    os_unfair_lock_unlock(&st->_lock);
+    return m;
+}
+static void ps_vcam_set_wb_mode(id self, SEL _cmd, NSInteger m) {
+    (void)_cmd;
+    PSVirtualCaptureDeviceState *st = ps_vcam_dev_state(self);
+    os_unfair_lock_lock(&st->_lock);
+    st->_whiteBalanceMode = m;
+    os_unfair_lock_unlock(&st->_lock);
+}
+static ps_mi_cm_time_t ps_vcam_get_min_dur(id self, SEL _cmd) {
+    (void)_cmd;
+    PSVirtualCaptureDeviceState *st = ps_vcam_dev_state(self);
+    os_unfair_lock_lock(&st->_lock);
+    ps_mi_cm_time_t t = st->_activeMinDur;
+    os_unfair_lock_unlock(&st->_lock);
+    return t;
+}
+static void ps_vcam_set_min_dur(id self, SEL _cmd, ps_mi_cm_time_t t) {
+    (void)_cmd;
+    PSVirtualCaptureDeviceState *st = ps_vcam_dev_state(self);
+    os_unfair_lock_lock(&st->_lock);
+    st->_activeMinDur = t;
+    os_unfair_lock_unlock(&st->_lock);
+}
+static ps_mi_cm_time_t ps_vcam_get_max_dur(id self, SEL _cmd) {
+    (void)_cmd;
+    PSVirtualCaptureDeviceState *st = ps_vcam_dev_state(self);
+    os_unfair_lock_lock(&st->_lock);
+    ps_mi_cm_time_t t = st->_activeMaxDur;
+    os_unfair_lock_unlock(&st->_lock);
+    return t;
+}
+static void ps_vcam_set_max_dur(id self, SEL _cmd, ps_mi_cm_time_t t) {
+    (void)_cmd;
+    PSVirtualCaptureDeviceState *st = ps_vcam_dev_state(self);
+    os_unfair_lock_lock(&st->_lock);
+    st->_activeMaxDur = t;
+    os_unfair_lock_unlock(&st->_lock);
+}
+static BOOL ps_vcam_get_low_light(id self, SEL _cmd) {
+    (void)_cmd;
+    PSVirtualCaptureDeviceState *st = ps_vcam_dev_state(self);
+    os_unfair_lock_lock(&st->_lock);
+    BOOL b = st->_lowLightBoost;
+    os_unfair_lock_unlock(&st->_lock);
+    return b;
+}
+static void ps_vcam_set_low_light(id self, SEL _cmd, BOOL b) {
+    (void)_cmd;
+    PSVirtualCaptureDeviceState *st = ps_vcam_dev_state(self);
+    os_unfair_lock_lock(&st->_lock);
+    st->_lowLightBoost = b;
+    os_unfair_lock_unlock(&st->_lock);
+}
+static BOOL ps_vcam_get_subj_area(id self, SEL _cmd) {
+    (void)_cmd;
+    PSVirtualCaptureDeviceState *st = ps_vcam_dev_state(self);
+    os_unfair_lock_lock(&st->_lock);
+    BOOL b = st->_subjectAreaChangeMonitoringEnabled;
+    os_unfair_lock_unlock(&st->_lock);
+    return b;
+}
+static void ps_vcam_set_subj_area(id self, SEL _cmd, BOOL b) {
+    (void)_cmd;
+    PSVirtualCaptureDeviceState *st = ps_vcam_dev_state(self);
+    os_unfair_lock_lock(&st->_lock);
+    st->_subjectAreaChangeMonitoringEnabled = b;
+    os_unfair_lock_unlock(&st->_lock);
 }
 
 static float ps_vcam_lensAperture(id self, SEL _cmd) {
@@ -1357,6 +2363,7 @@ static Class ps_virtual_capture_device_class(void) {
             IMP imp;
             const char *types;
         } kVCamMethods[] = {
+            { "dealloc", (IMP)ps_virtual_root_dealloc, "v@:" },
             { "class", (IMP)ps_vcam_class, "#@:" },
             { "position", (IMP)ps_vcam_position, "q@:" },
             { "uniqueID", (IMP)ps_vcam_uniqueID, "@@:" },
@@ -1369,23 +2376,72 @@ static Class ps_virtual_capture_device_class(void) {
             { "isSuspended", (IMP)ps_vcam_return_no, "B@:" },
             { "hasFlash", (IMP)ps_vcam_hasFlashOrTorch, "B@:" },
             { "isFlashAvailable", (IMP)ps_vcam_hasFlashOrTorch, "B@:" },
+            { "flashMode", (IMP)ps_vcam_get_flash_mode, "q@:" },
+            { "setFlashMode:", (IMP)ps_vcam_set_flash_mode, "v@:q" },
+            { "isFlashModeSupported:", (IMP)ps_vcam_torch_mode_supp, "B@:q" },
+            { "isFlashActive", (IMP)ps_vcam_return_no, "B@:" },
             { "hasTorch", (IMP)ps_vcam_hasFlashOrTorch, "B@:" },
             { "isTorchAvailable", (IMP)ps_vcam_hasFlashOrTorch, "B@:" },
+            { "torchMode", (IMP)ps_vcam_get_torch_mode, "q@:" },
+            { "setTorchMode:", (IMP)ps_vcam_set_torch_mode, "v@:q" },
+            { "isTorchModeSupported:", (IMP)ps_vcam_torch_mode_supp, "B@:q" },
+            { "isTorchActive", (IMP)ps_vcam_is_torch_active, "B@:" },
+            { "torchLevel", (IMP)ps_vcam_get_torch_level, "f@:" },
+            { "setTorchModeOnWithLevel:error:", (IMP)ps_vcam_set_torch_level, "B@:f^@" },
             { "transportType", (IMP)ps_vcam_transportType, "i@:" },
             { "isVirtualDevice", (IMP)ps_vcam_return_no, "B@:" },
             { "formats", (IMP)ps_vcam_formats, "@@:" },
-            { "activeFormat", (IMP)ps_vcam_nil_getter, "@@:" },
+            { "activeFormat", (IMP)ps_vcam_activeFormat, "@@:" },
+            { "setActiveFormat:", (IMP)ps_vcam_setActiveFormat, "v@:@" },
             { "lockForConfiguration:", (IMP)ps_vcam_lockForConfiguration, "B@:^@" },
             { "unlockForConfiguration", (IMP)ps_vcam_unlockForConfiguration, "v@:" },
             { "minAvailableVideoZoomFactor", (IMP)ps_vcam_zoom_one, "d@:" },
-            { "maxAvailableVideoZoomFactor", (IMP)ps_vcam_zoom_one, "d@:" },
-            { "videoZoomFactor", (IMP)ps_vcam_zoom_one, "d@:" },
+            { "maxAvailableVideoZoomFactor", (IMP)ps_vcam_zoom_max, "d@:" },
+            { "videoZoomFactor", (IMP)ps_vcam_get_zoom, "d@:" },
+            { "setVideoZoomFactor:", (IMP)ps_vcam_set_zoom, "v@:d" },
+            { "rampToVideoZoomFactor:withRate:", (IMP)ps_vcam_ramp_zoom, "v@:df" },
+            { "cancelVideoZoomRamp", (IMP)ps_vcam_void_noop, "v@:" },
+            { "isRampingVideoZoom", (IMP)ps_vcam_return_no, "B@:" },
             { "lensAperture", (IMP)ps_vcam_lensAperture, "f@:" },
-            { "isFocusModeSupported:", (IMP)ps_vcam_return_no_arg1, "B@:q" },
-            { "isExposureModeSupported:", (IMP)ps_vcam_return_no_arg1, "B@:q" },
-            { "isWhiteBalanceModeSupported:", (IMP)ps_vcam_return_no_arg1, "B@:q" },
+            { "focusMode", (IMP)ps_vcam_get_focus_mode, "q@:" },
+            { "setFocusMode:", (IMP)ps_vcam_set_focus_mode, "v@:q" },
+            { "isFocusModeSupported:", (IMP)ps_vcam_mode_0_to_2_supp, "B@:q" },
+            { "isFocusPointOfInterestSupported", (IMP)ps_vcam_bool_yes, "B@:" },
+            { "focusPointOfInterest", (IMP)ps_vcam_get_focus_poi, "{CGPoint=dd}@:" },
+            { "setFocusPointOfInterest:", (IMP)ps_vcam_set_focus_poi, "v@:{CGPoint=dd}" },
+            { "isAdjustingFocus", (IMP)ps_vcam_return_no, "B@:" },
+            { "isAutoFocusRangeRestrictionSupported", (IMP)ps_vcam_return_no, "B@:" },
+            { "autoFocusRangeRestriction", (IMP)ps_vcam_get_af_range, "q@:" },
+            { "setAutoFocusRangeRestriction:", (IMP)ps_vcam_set_af_range, "v@:q" },
+            { "isSmoothAutoFocusSupported", (IMP)ps_vcam_return_no, "B@:" },
+            { "isSmoothAutoFocusEnabled", (IMP)ps_vcam_get_smooth_af, "B@:" },
+            { "setSmoothAutoFocusEnabled:", (IMP)ps_vcam_set_smooth_af, "v@:B" },
+            { "exposureMode", (IMP)ps_vcam_get_exp_mode, "q@:" },
+            { "setExposureMode:", (IMP)ps_vcam_set_exp_mode, "v@:q" },
+            { "isExposureModeSupported:", (IMP)ps_vcam_mode_0_to_2_supp, "B@:q" },
+            { "isExposurePointOfInterestSupported", (IMP)ps_vcam_bool_yes, "B@:" },
+            { "exposurePointOfInterest", (IMP)ps_vcam_get_exp_poi, "{CGPoint=dd}@:" },
+            { "setExposurePointOfInterest:", (IMP)ps_vcam_set_exp_poi, "v@:{CGPoint=dd}" },
+            { "isAdjustingExposure", (IMP)ps_vcam_return_no, "B@:" },
+            { "exposureTargetBias", (IMP)ps_vcam_bias_zero, "f@:" },
+            { "minExposureTargetBias", (IMP)ps_vcam_bias_min, "f@:" },
+            { "maxExposureTargetBias", (IMP)ps_vcam_bias_max, "f@:" },
+            { "whiteBalanceMode", (IMP)ps_vcam_get_wb_mode, "q@:" },
+            { "setWhiteBalanceMode:", (IMP)ps_vcam_set_wb_mode, "v@:q" },
+            { "isWhiteBalanceModeSupported:", (IMP)ps_vcam_mode_0_to_2_supp, "B@:q" },
+            { "isAdjustingWhiteBalance", (IMP)ps_vcam_return_no, "B@:" },
+            { "activeVideoMinFrameDuration", (IMP)ps_vcam_get_min_dur, "{?=qiIq}@:" },
+            { "setActiveVideoMinFrameDuration:", (IMP)ps_vcam_set_min_dur, "v@:{?=qiIq}" },
+            { "activeVideoMaxFrameDuration", (IMP)ps_vcam_get_max_dur, "{?=qiIq}@:" },
+            { "setActiveVideoMaxFrameDuration:", (IMP)ps_vcam_set_max_dur, "v@:{?=qiIq}" },
+            { "isLowLightBoostSupported", (IMP)ps_vcam_return_no, "B@:" },
+            { "automaticallyEnablesLowLightBoostWhenAvailable", (IMP)ps_vcam_get_low_light, "B@:" },
+            { "setAutomaticallyEnablesLowLightBoostWhenAvailable:", (IMP)ps_vcam_set_low_light, "v@:B" },
+            { "isSubjectAreaChangeMonitoringEnabled", (IMP)ps_vcam_get_subj_area, "B@:" },
+            { "setSubjectAreaChangeMonitoringEnabled:", (IMP)ps_vcam_set_subj_area, "v@:B" },
             { "supportsAVCaptureSessionPreset:", (IMP)ps_vcam_supports_preset, "B@:@" },
             { "description", (IMP)ps_vcam_description, "@@:" },
+            { "debugDescription", (IMP)ps_vcam_description, "@@:" },
         };
         for (size_t i = 0; i < sizeof(kVCamMethods) / sizeof(kVCamMethods[0]); i++) {
             ps_vcam_add_registered_method(cls, avCls, sel_registerName(kVCamMethods[i].selName),
@@ -1839,6 +2895,36 @@ static NSArray *ps_filter_capture_devices(NSArray *devices, BOOL isAppCaller) {
         : filtered;
 }
 
++ (NSInteger) pm_ps_av_authorizationStatusForMediaType:(NSString *)mediaType {
+    const void *caller = __builtin_return_address(0);
+    if (![PTSafeMode isActive] &&
+        !ps_is_effective_system_or_playtools_caller(caller) &&
+        [mediaType isKindOfClass:[NSString class]] &&
+        [mediaType isEqualToString:@"vide"] &&
+        pt_vcam_feed_is_enabled_for_position(0)) {
+        return 3; // AVAuthorizationStatusAuthorized
+    }
+    return [self pm_ps_av_authorizationStatusForMediaType:mediaType];
+}
+
++ (void) pm_ps_av_requestAccessForMediaType:(NSString *)mediaType completionHandler:(void (^)(BOOL granted))handler {
+    const void *caller = __builtin_return_address(0);
+    if (![PTSafeMode isActive] &&
+        !ps_is_effective_system_or_playtools_caller(caller) &&
+        [mediaType isKindOfClass:[NSString class]] &&
+        [mediaType isEqualToString:@"vide"] &&
+        pt_vcam_feed_is_enabled_for_position(0)) {
+        if (handler != nil) {
+            void (^userHandler)(BOOL) = [handler copy];
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+                userHandler(YES);
+            });
+        }
+        return;
+    }
+    [self pm_ps_av_requestAccessForMediaType:mediaType completionHandler:handler];
+}
+
 + (id) pm_ps_av_defaultDeviceWithMediaType:(NSString *)mediaType {
     id dev = [self pm_ps_av_defaultDeviceWithMediaType:mediaType];
     BOOL isAppCaller = NO, allowVirtualCam = NO;
@@ -1853,8 +2939,25 @@ static NSArray *ps_filter_capture_devices(NSArray *devices, BOOL isAppCaller) {
             }
         }
     }
-    if (dev == nil && allowVirtualCam && [mediaType isKindOfClass:[NSString class]] && [mediaType isEqualToString:@"vide"]) {
-        return ps_virtual_camera_for_position(1);
+    if (allowVirtualCam && [mediaType isKindOfClass:[NSString class]] && [mediaType isEqualToString:@"vide"]) {
+        if (pt_vcam_feed_is_enabled_for_position(1)) {
+            NSInteger curPos = (dev != nil && [dev respondsToSelector:@selector(position)])
+                ? ((NSInteger (*)(id, SEL))objc_msgSend)(dev, @selector(position))
+                : 0;
+            if (dev == nil || curPos != 1) {
+                NSArray *filtered = ps_filter_capture_devices([self pm_ps_av_devicesWithMediaType:mediaType], isAppCaller);
+                for (id d in filtered) {
+                    if ([d respondsToSelector:@selector(position)] &&
+                        ((NSInteger (*)(id, SEL))objc_msgSend)(d, @selector(position)) == 1) {
+                        return d;
+                    }
+                }
+                return ps_virtual_camera_for_position(1);
+            }
+        }
+        if (dev == nil) {
+            return ps_virtual_camera_for_position(1);
+        }
     }
     return dev;
 }
@@ -1942,6 +3045,7 @@ static id ps_av_virtual_device_input_or_error(id device, NSError **outError) {
 
 - (id) pm_ps_av_initWithDevice:(id)device error:(NSError **)outError {
     if (ps_is_virtual_capture_device(device)) {
+        (void)[self pm_ps_av_initWithDevice:nil error:NULL];
         return ps_av_virtual_device_input_or_error(device, outError);
     }
     return [self pm_ps_av_initWithDevice:device error:outError];
@@ -2044,6 +3148,289 @@ PS_DEFINE_FONTDESC_MATCH_HOOK(pm_ps_ctfontdesc_matchingFontDescriptorsWithMandat
 PS_DEFINE_FONTDESC_MATCH_HOOK(pm_ps_uictfontdesc_matchingFontDescriptorsWithMandatoryKeys)
 #undef PS_DEFINE_FONTDESC_MATCH_HOOK
 
+static os_unfair_lock s_uifd_lock = OS_UNFAIR_LOCK_INIT;
+static CFMutableDictionaryRef s_uifd_obj_for_key_dict = NULL;
+static CFMutableDictionaryRef s_uifd_font_attrs_dict = NULL;
+
+static id ps_sanitize_font_desc_url_attr_val(id val) {
+    if (![val isKindOfClass:[NSURL class]]) {
+        return val;
+    }
+    NSURL *url = (NSURL *)val;
+    if (ps_is_hidden_desktop_font_url(url)) {
+        return nil;
+    }
+    return ps_rewrite_font_url_to_ios(url);
+}
+
+static BOOL ps_is_font_url_attribute_key(id key) {
+    if (![key isKindOfClass:[NSString class]]) {
+        return NO;
+    }
+    NSString *k = (NSString *)key;
+    return ([k isEqualToString:(__bridge NSString *)kCTFontURLAttribute] ||
+            [k isEqualToString:@"NSCTFontFileURLAttribute"]);
+}
+
+- (id) pm_ps_uifd_objectForKey:(NSString *)attributeName {
+    BOOL pushed = NO;
+    IMP origIMP = ps_lookup_orig_imp_and_push(&s_uifd_lock, s_uifd_obj_for_key_dict, self, &pushed);
+    id res = nil;
+    if (origIMP != NULL) {
+        @try {
+            res = ((id (*)(id, SEL, id))origIMP)(self, sel_registerName("objectForKey:"), attributeName);
+        } @finally {
+            ps_pop_orig_imp_frame(pushed);
+        }
+    }
+    if (res != nil &&
+        ps_is_font_url_attribute_key(attributeName) &&
+        ps_mi_is_app_bypass_caller(__builtin_return_address(0))) {
+        return ps_sanitize_font_desc_url_attr_val(res);
+    }
+    return res;
+}
+
+- (NSDictionary<NSString *, id> *) pm_ps_uifd_fontAttributes {
+    BOOL pushed = NO;
+    IMP origIMP = ps_lookup_orig_imp_and_push(&s_uifd_lock, s_uifd_font_attrs_dict, self, &pushed);
+    NSDictionary *res = nil;
+    if (origIMP != NULL) {
+        @try {
+            res = ((NSDictionary * (*)(id, SEL))origIMP)(self, sel_registerName("fontAttributes"));
+        } @finally {
+            ps_pop_orig_imp_frame(pushed);
+        }
+    }
+    if (res.count > 0 && ps_mi_is_app_bypass_caller(__builtin_return_address(0))) {
+        NSString *ctKey = (__bridge NSString *)kCTFontURLAttribute;
+        id v1 = res[ctKey];
+        id v2 = res[@"NSCTFontFileURLAttribute"];
+        if ([v1 isKindOfClass:[NSURL class]] || [v2 isKindOfClass:[NSURL class]]) {
+            NSMutableDictionary *m = [res mutableCopy];
+            if ([v1 isKindOfClass:[NSURL class]]) {
+                id nv = ps_sanitize_font_desc_url_attr_val(v1);
+                if (nv != nil) {
+                    m[ctKey] = nv;
+                } else {
+                    [m removeObjectForKey:ctKey];
+                }
+            }
+            if ([v2 isKindOfClass:[NSURL class]]) {
+                id nv = ps_sanitize_font_desc_url_attr_val(v2);
+                if (nv != nil) {
+                    m[@"NSCTFontFileURLAttribute"] = nv;
+                } else {
+                    [m removeObjectForKey:@"NSCTFontFileURLAttribute"];
+                }
+            }
+            return [m copy];
+        }
+    }
+    return res;
+}
+
+static PSVirtualHapticEngineState *ps_ch_state(id eng) {
+    PSVirtualHapticEngineState *st = objc_getAssociatedObject(eng, &kPSCHEngineStateKey);
+    if (st == nil && eng != nil) {
+        PSVirtualHapticEngineState *fresh = [[PSVirtualHapticEngineState alloc] init];
+        os_unfair_lock_lock(&s_ps_mi_lazy_state_lock);
+        st = objc_getAssociatedObject(eng, &kPSCHEngineStateKey);
+        if (st == nil) {
+            st = fresh;
+            objc_setAssociatedObject(eng, &kPSCHEngineStateKey, st, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        os_unfair_lock_unlock(&s_ps_mi_lazy_state_lock);
+    }
+    return st;
+}
+
+static Class ps_ch_virtual_engine_class(void) {
+    static Class s_cls = Nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        Class chCls = objc_getClass("CHHapticEngine");
+        if (chCls == Nil) return;
+        Protocol *pPlayer = objc_getProtocol("CHHapticPatternPlayer");
+        Protocol *pAdv = objc_getProtocol("CHHapticAdvancedPatternPlayer");
+        if (pPlayer != NULL) class_addProtocol([PSVirtualHapticPlayer class], pPlayer);
+        if (pAdv != NULL) class_addProtocol([PSVirtualHapticPlayer class], pAdv);
+
+        Class cls = objc_allocateClassPair(chCls, "PSVirtualHapticEngine", 0);
+        if (cls == Nil) {
+            s_cls = objc_getClass("PSVirtualHapticEngine");
+            if (s_cls != Nil) pt_register_hidden_runtime_class_ptr(s_cls);
+            return;
+        }
+        IMP initIMP = class_getMethodImplementation([NSObject class], @selector(init));
+        if (initIMP != NULL) class_addMethod(cls, @selector(init), initIMP, "@@:");
+        class_addMethod(cls, sel_registerName("dealloc"), (IMP)ps_virtual_root_dealloc, "v@:");
+
+        Class (^retCls)(id) = ^Class(id _s) { (void)_s; return chCls; };
+        NSTimeInterval (^curTime)(id) = ^NSTimeInterval(id _s) { (void)_s; return [[NSProcessInfo processInfo] systemUptime]; };
+        id (^stoppedGet)(id) = ^id(id s) {
+            PSVirtualHapticEngineState *st = ps_ch_state(s);
+            os_unfair_lock_lock(&st->_lock); id b = st->_stoppedHandler; os_unfair_lock_unlock(&st->_lock); return b;
+        };
+        void (^stoppedSet)(id, void (^)(NSInteger)) = ^void(id s, void (^h)(NSInteger)) {
+            PSVirtualHapticEngineState *st = ps_ch_state(s);
+            void (^copied)(NSInteger) = [h copy];
+            os_unfair_lock_lock(&st->_lock);
+            id oldHandler = st->_stoppedHandler;
+            st->_stoppedHandler = copied;
+            os_unfair_lock_unlock(&st->_lock);
+            (void)oldHandler;
+        };
+        id (^resetGet)(id) = ^id(id s) {
+            PSVirtualHapticEngineState *st = ps_ch_state(s);
+            os_unfair_lock_lock(&st->_lock); id b = st->_resetHandler; os_unfair_lock_unlock(&st->_lock); return b;
+        };
+        void (^resetSet)(id, void (^)(void)) = ^void(id s, void (^h)(void)) {
+            PSVirtualHapticEngineState *st = ps_ch_state(s);
+            void (^copied)(void) = [h copy];
+            os_unfair_lock_lock(&st->_lock);
+            id oldHandler = st->_resetHandler;
+            st->_resetHandler = copied;
+            os_unfair_lock_unlock(&st->_lock);
+            (void)oldHandler;
+        };
+        BOOL (^startSync)(id, NSError **) = ^BOOL(id s, NSError **e) {
+            if (e) *e = nil;
+            PSVirtualHapticEngineState *st = ps_ch_state(s);
+            os_unfair_lock_lock(&st->_lock); st->_running = YES; os_unfair_lock_unlock(&st->_lock);
+            return YES;
+        };
+        void (^startAsync)(id, void (^)(NSError *)) = ^void(id s, void (^h)(NSError *)) {
+            PSVirtualHapticEngineState *st = ps_ch_state(s);
+            os_unfair_lock_lock(&st->_lock); st->_running = YES; os_unfair_lock_unlock(&st->_lock);
+            if (h) {
+                void (^hc)(NSError *) = [h copy];
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{ hc(nil); });
+            }
+        };
+        void (^stopAsync)(id, void (^)(NSError *)) = ^void(id s, void (^h)(NSError *)) {
+            PSVirtualHapticEngineState *st = ps_ch_state(s);
+            os_unfair_lock_lock(&st->_lock); st->_running = NO; os_unfair_lock_unlock(&st->_lock);
+            if (h) {
+                void (^hc)(NSError *) = [h copy];
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{ hc(nil); });
+            }
+        };
+        void (^notifyFin)(id, NSInteger (^)(NSError *)) = ^void(id s, NSInteger (^h)(NSError *)) {
+            if (h) {
+                NSInteger (^hc)(NSError *) = [h copy];
+                __weak id ws = s;
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+                    NSInteger action = hc(nil);
+                    id ss = ws;
+                    if (ss != nil && action == 1) {
+                        PSVirtualHapticEngineState *st = ps_ch_state(ss);
+                        os_unfair_lock_lock(&st->_lock); st->_running = NO; os_unfair_lock_unlock(&st->_lock);
+                    }
+                });
+            }
+        };
+        id (^mkPlayer)(id, id, NSError **) = ^id(id _s, id pat, NSError **e) {
+            (void)_s; (void)pat;
+            if (e) *e = nil;
+            return [[PSVirtualHapticPlayer alloc] init];
+        };
+        BOOL (^playOk)(id, id, NSError **) = ^BOOL(id _s, id a, NSError **e) {
+            (void)_s; (void)a;
+            if (e) *e = nil;
+            return YES;
+        };
+        NSUInteger (^regRes)(id, id, id, NSError **) = ^NSUInteger(id s, id url, id opts, NSError **e) {
+            (void)url; (void)opts;
+            if (e) *e = nil;
+            PSVirtualHapticEngineState *st = ps_ch_state(s);
+            os_unfair_lock_lock(&st->_lock); NSUInteger rid = st->_nextResourceID++; os_unfair_lock_unlock(&st->_lock);
+            return rid;
+        };
+        BOOL (^unregRes)(id, NSUInteger, NSError **) = ^BOOL(id _s, NSUInteger rid, NSError **e) {
+            (void)_s; (void)rid;
+            if (e) *e = nil;
+            return YES;
+        };
+
+#define PS_CH_BOOL_PROP(getSel, setSel, field)                                                       \
+        class_addMethod(cls, sel_registerName(getSel), imp_implementationWithBlock(^BOOL(id s) {     \
+            PSVirtualHapticEngineState *st = ps_ch_state(s);                                         \
+            os_unfair_lock_lock(&st->_lock); BOOL v = st->field; os_unfair_lock_unlock(&st->_lock); \
+            return v;                                                                                \
+        }), "B@:");                                                                                  \
+        class_addMethod(cls, sel_registerName(setSel), imp_implementationWithBlock(^void(id s, BOOL v) { \
+            PSVirtualHapticEngineState *st = ps_ch_state(s);                                         \
+            os_unfair_lock_lock(&st->_lock); st->field = v; os_unfair_lock_unlock(&st->_lock);      \
+        }), "v@:B")
+
+        class_addMethod(cls, sel_registerName("class"), imp_implementationWithBlock(retCls), "#@:");
+        class_addMethod(cls, sel_registerName("description"), (IMP)ps_mi_virtual_description, "@@:");
+        class_addMethod(cls, sel_registerName("debugDescription"), (IMP)ps_mi_virtual_description, "@@:");
+        class_addMethod(cls, sel_registerName("currentTime"), imp_implementationWithBlock(curTime), "d@:");
+        class_addMethod(cls, sel_registerName("stoppedHandler"), imp_implementationWithBlock(stoppedGet), "@?@:");
+        class_addMethod(cls, sel_registerName("setStoppedHandler:"), imp_implementationWithBlock(stoppedSet), "v@:@?");
+        class_addMethod(cls, sel_registerName("resetHandler"), imp_implementationWithBlock(resetGet), "@?@:");
+        class_addMethod(cls, sel_registerName("setResetHandler:"), imp_implementationWithBlock(resetSet), "v@:@?");
+        PS_CH_BOOL_PROP("playsHapticsOnly", "setPlaysHapticsOnly:", _playsHapticsOnly);
+        PS_CH_BOOL_PROP("playsAudioOnly", "setPlaysAudioOnly:", _playsAudioOnly);
+        PS_CH_BOOL_PROP("isMutedForAudio", "setIsMutedForAudio:", _isMutedForAudio);
+        PS_CH_BOOL_PROP("isMutedForHaptics", "setIsMutedForHaptics:", _isMutedForHaptics);
+        PS_CH_BOOL_PROP("isAutoShutdownEnabled", "setAutoShutdownEnabled:", _isAutoShutdownEnabled);
+        class_addMethod(cls, sel_registerName("startAndReturnError:"), imp_implementationWithBlock(startSync), "B@:^@");
+        class_addMethod(cls, sel_registerName("startWithCompletionHandler:"), imp_implementationWithBlock(startAsync), "v@:@?");
+        class_addMethod(cls, sel_registerName("stopWithCompletionHandler:"), imp_implementationWithBlock(stopAsync), "v@:@?");
+        class_addMethod(cls, sel_registerName("notifyWhenPlayersFinished:"), imp_implementationWithBlock(notifyFin), "v@:@?");
+        class_addMethod(cls, sel_registerName("createPlayerWithPattern:error:"), imp_implementationWithBlock(mkPlayer), "@@:@^@");
+        class_addMethod(cls, sel_registerName("createAdvancedPlayerWithPattern:error:"), imp_implementationWithBlock(mkPlayer), "@@:@^@");
+        class_addMethod(cls, sel_registerName("playPatternFromURL:error:"), imp_implementationWithBlock(playOk), "B@:@^@");
+        class_addMethod(cls, sel_registerName("playPatternFromData:error:"), imp_implementationWithBlock(playOk), "B@:@^@");
+        class_addMethod(cls, sel_registerName("registerAudioResource:options:error:"), imp_implementationWithBlock(regRes), "Q@:@@^@");
+        class_addMethod(cls, sel_registerName("unregisterAudioResource:error:"), imp_implementationWithBlock(unregRes), "B@:Q^@");
+#undef PS_CH_BOOL_PROP
+
+        objc_registerClassPair(cls);
+        pt_register_hidden_class("PSVirtualHapticEngine");
+        pt_register_hidden_runtime_class_ptr(cls);
+        s_cls = cls;
+    });
+    return s_cls;
+}
+
+- (id) pm_ps_ch_initAndReturnError:(NSError **)error {
+    NSError *localErr = nil;
+    id orig = [self pm_ps_ch_initAndReturnError:&localErr];
+    if (orig == nil && localErr != nil && localErr.code == -4809 &&
+        ps_mi_is_app_bypass_caller(__builtin_return_address(0)) &&
+        ps_is_iphone_device_model()) {
+        Class virtCls = ps_ch_virtual_engine_class();
+        id virt = virtCls ? [[virtCls alloc] init] : nil;
+        if (virt != nil) {
+            if (error != NULL) *error = nil;
+            return virt;
+        }
+    }
+    if (error != NULL) *error = localErr;
+    return orig;
+}
+
+- (id) pm_ps_ch_initWithAudioSession:(id)audioSession error:(NSError **)error {
+    NSError *localErr = nil;
+    id orig = [self pm_ps_ch_initWithAudioSession:audioSession error:&localErr];
+    if (orig == nil && localErr != nil && localErr.code == -4809 &&
+        ps_mi_is_app_bypass_caller(__builtin_return_address(0)) &&
+        ps_is_iphone_device_model()) {
+        Class virtCls = ps_ch_virtual_engine_class();
+        id virt = virtCls ? [[virtCls alloc] init] : nil;
+        if (virt != nil) {
+            if (error != NULL) *error = nil;
+            return virt;
+        }
+    }
+    if (error != NULL) *error = localErr;
+    return orig;
+}
+
 - (BOOL) pm_ps_ch_supportsHaptics {
     if (pt_is_bypass_enabled() &&
         !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
@@ -2113,27 +3500,47 @@ static NSError *ps_la_watch_unavailable_error(void) {
                            userInfo:@{ NSLocalizedDescriptionKey : @"Apple Watch authentication is not available." }];
 }
 
+static NSError *ps_la_rewrite_biometry_error(NSError *err) {
+    if (err != nil &&
+        [err.domain isEqualToString:@"com.apple.LocalAuthentication"] &&
+        (err.code == -6 || err.code == -12 || err.code == -13)) {
+        return [NSError errorWithDomain:@"com.apple.LocalAuthentication"
+                                   code:-7
+                               userInfo:@{ NSLocalizedDescriptionKey : @"No identities are enrolled." }];
+    }
+    return err;
+}
+
+static NSInteger ps_la_effective_policy(NSInteger policy, BOOL *outRejectWatch) {
+    if (policy == 4) { // LAPolicyDeviceOwnerAuthenticationWithBiometricsOrCompanion
+        NSOperatingSystemVersion ver = {0};
+        if (!ps_is_reported_ios_13_or_older() && ps_get_cached_ios_sysver(&ver, NULL) && ver.majorVersion >= 18) {
+            if (outRejectWatch) *outRejectWatch = NO;
+            return 1; // LAPolicyDeviceOwnerAuthenticationWithBiometrics
+        }
+    }
+    if (outRejectWatch) *outRejectWatch = (policy == 3 || policy >= 4);
+    return policy;
+}
+
 - (BOOL) pm_ps_la_canEvaluatePolicy:(NSInteger)policy error:(NSError **)error {
     const void *caller = __builtin_return_address(0);
     BOOL isAppCaller = pt_is_bypass_enabled() && !ps_is_effective_system_or_playtools_caller(caller);
-    if (isAppCaller && policy >= 3) {
+    BOOL rejectWatch = NO;
+    NSInteger effPolicy = isAppCaller ? ps_la_effective_policy(policy, &rejectWatch) : policy;
+    if (isAppCaller && rejectWatch) {
         if (error != NULL) {
             *error = ps_la_watch_unavailable_error();
         }
         return NO;
     }
-    BOOL ok = [self pm_ps_la_canEvaluatePolicy:policy error:error];
+    BOOL ok = [self pm_ps_la_canEvaluatePolicy:effPolicy error:error];
     objc_setAssociatedObject(self,
                              &kPSLAContextEvaluatedKey,
                              @YES,
                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    if (!ok && isAppCaller && (policy == 1 || policy == 2) &&
-        error != NULL && *error != nil &&
-        [(*error).domain isEqualToString:@"com.apple.LocalAuthentication"] &&
-        (*error).code == -6) {
-        *error = [NSError errorWithDomain:@"com.apple.LocalAuthentication"
-                                     code:-7
-                                 userInfo:@{ NSLocalizedDescriptionKey : @"No identities are enrolled." }];
+    if (!ok && isAppCaller && (effPolicy == 1 || effPolicy == 2) && error != NULL && *error != nil) {
+        *error = ps_la_rewrite_biometry_error(*error);
     }
     return ok;
 }
@@ -2142,11 +3549,16 @@ static NSError *ps_la_watch_unavailable_error(void) {
                  localizedReason:(NSString *)localizedReason
                            reply:(void (^)(BOOL success, NSError *error))reply {
     const void *caller = __builtin_return_address(0);
-    if (pt_is_bypass_enabled() &&
-        !ps_is_effective_system_or_playtools_caller(caller) &&
-        policy >= 3) {
+    BOOL isAppCaller = pt_is_bypass_enabled() && !ps_is_effective_system_or_playtools_caller(caller);
+    BOOL rejectWatch = NO;
+    NSInteger effPolicy = isAppCaller ? ps_la_effective_policy(policy, &rejectWatch) : policy;
+    if (isAppCaller && rejectWatch) {
         if (reply != nil) {
-            reply(NO, ps_la_watch_unavailable_error());
+            void (^userReply)(BOOL, NSError *) = [reply copy];
+            NSError *err = ps_la_watch_unavailable_error();
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+                userReply(NO, err);
+            });
         }
         return;
     }
@@ -2154,7 +3566,37 @@ static NSError *ps_la_watch_unavailable_error(void) {
                              &kPSLAContextEvaluatedKey,
                              @YES,
                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    [self pm_ps_la_evaluatePolicy:policy localizedReason:localizedReason reply:reply];
+    void (^wrappedReply)(BOOL, NSError *) = reply;
+    if (isAppCaller && reply != nil && (effPolicy == 1 || effPolicy == 2)) {
+        void (^userReply)(BOOL, NSError *) = [reply copy];
+        wrappedReply = ^(BOOL success, NSError *err) {
+            userReply(success, success ? err : ps_la_rewrite_biometry_error(err));
+        };
+    }
+    [self pm_ps_la_evaluatePolicy:effPolicy localizedReason:localizedReason reply:wrappedReply];
+}
+
+- (void) pm_ps_la_evaluateAccessControl:(id)accessControl
+                              operation:(NSInteger)operation
+                        localizedReason:(NSString *)localizedReason
+                                  reply:(void (^)(BOOL success, NSError *error))reply {
+    const void *caller = __builtin_return_address(0);
+    BOOL isAppCaller = pt_is_bypass_enabled() && !ps_is_effective_system_or_playtools_caller(caller);
+    objc_setAssociatedObject(self,
+                             &kPSLAContextEvaluatedKey,
+                             @YES,
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    void (^wrappedReply)(BOOL, NSError *) = reply;
+    if (isAppCaller && reply != nil) {
+        void (^userReply)(BOOL, NSError *) = [reply copy];
+        wrappedReply = ^(BOOL success, NSError *err) {
+            userReply(success, success ? err : ps_la_rewrite_biometry_error(err));
+        };
+    }
+    [self pm_ps_la_evaluateAccessControl:accessControl
+                               operation:operation
+                         localizedReason:localizedReason
+                                   reply:wrappedReply];
 }
 
 static NSInteger ps_sanitize_la_biometry_type(NSInteger orig) {
@@ -2196,11 +3638,14 @@ static NSInteger ps_sanitize_la_biometry_type(NSInteger orig) {
         }
         atomic_store_explicit(&s_gc_app_bg_events, shouldMonitor ? true : false, memory_order_release);
         atomic_store_explicit(&s_gc_app_bg_events_set, true, memory_order_release);
-        if (!shouldMonitor && atomic_load_explicit(&s_gc_playtools_bg_active, memory_order_acquire)) {
+        if (!shouldMonitor &&
+            ![PTSafeMode isActive] &&
+            [[PlaySettings shared] keymapping] &&
+            atomic_load_explicit(&s_gc_playtools_bg_active, memory_order_acquire)) {
             return;
         }
-    } else if (shouldMonitor) {
-        atomic_store_explicit(&s_gc_playtools_bg_active, true, memory_order_release);
+    } else {
+        atomic_store_explicit(&s_gc_playtools_bg_active, shouldMonitor ? true : false, memory_order_release);
     }
     [self pm_ps_gc_setShouldMonitorBackgroundEvents:shouldMonitor];
 }
@@ -2218,6 +3663,15 @@ static NSInteger ps_sanitize_la_biometry_type(NSInteger orig) {
     return [self pm_ps_gc_shouldMonitorBackgroundEvents];
 }
 
++ (id) pm_ps_gc_currentController {
+    if (pt_is_bypass_enabled() &&
+        ps_is_reported_ios_13_or_older() &&
+        !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+        return nil;
+    }
+    return [self pm_ps_gc_currentController];
+}
+
 + (BOOL) pm_ps_gc_respondsToSelector:(SEL)aSelector {
     const void *caller = __builtin_return_address(0);
     if (aSelector != NULL &&
@@ -2227,7 +3681,8 @@ static NSInteger ps_sanitize_la_biometry_type(NSInteger orig) {
             return NO;
         }
         if ((aSelector == NSSelectorFromString(@"shouldMonitorBackgroundEvents") ||
-             aSelector == NSSelectorFromString(@"setShouldMonitorBackgroundEvents:")) &&
+             aSelector == NSSelectorFromString(@"setShouldMonitorBackgroundEvents:") ||
+             aSelector == NSSelectorFromString(@"current")) &&
             ps_is_reported_ios_13_or_older()) {
             return NO;
         }
@@ -2235,18 +3690,32 @@ static NSInteger ps_sanitize_la_biometry_type(NSInteger orig) {
     return [self pm_ps_gc_respondsToSelector:aSelector];
 }
 
-#define PS_DEFINE_GC_EMPTY_HOOK(retType, methodName, emptyRet)                          \
-+ (retType) methodName {                                                                \
-    if (ps_mi_is_app_bypass_caller(__builtin_return_address(0))) {                      \
-        return (emptyRet);                                                              \
-    }                                                                                   \
-    return [self methodName];                                                           \
+static inline BOOL ps_gc_should_hide_mouse(const void *caller) {
+    return ![PTSafeMode isActive] &&
+           !ps_is_effective_system_or_playtools_caller(caller) &&
+           (pt_is_bypass_enabled() || [[PlaySettings shared] disableBuiltinMouse]);
 }
 
-PS_DEFINE_GC_EMPTY_HOOK(NSArray *, pm_ps_gc_mice, @[])
-PS_DEFINE_GC_EMPTY_HOOK(id, pm_ps_gc_currentMouse, nil)
-PS_DEFINE_GC_EMPTY_HOOK(id, pm_ps_gc_coalescedKeyboard, nil)
-#undef PS_DEFINE_GC_EMPTY_HOOK
++ (NSArray *) pm_ps_gc_mice {
+    if (ps_gc_should_hide_mouse(__builtin_return_address(0))) {
+        return @[];
+    }
+    return [self pm_ps_gc_mice];
+}
+
++ (id) pm_ps_gc_currentMouse {
+    if (ps_gc_should_hide_mouse(__builtin_return_address(0))) {
+        return nil;
+    }
+    return [self pm_ps_gc_currentMouse];
+}
+
++ (id) pm_ps_gc_coalescedKeyboard {
+    if (ps_mi_is_app_bypass_caller(__builtin_return_address(0))) {
+        return nil;
+    }
+    return [self pm_ps_gc_coalescedKeyboard];
+}
 
 static void ps_sanitize_jscontext_for_compat13(id ctx, const void *caller) {
     static _Thread_local BOOL s_tls_in_jsc_sanitize = NO;
@@ -2310,17 +3779,24 @@ static void ps_sanitize_jscontext_for_compat13(id ctx, const void *caller) {
     return ctx;
 }
 
-static BOOL ps_is_post13_7_sf_symbol_name(NSString *name) {
-    if (name == nil || name.length == 0) {
+__attribute__((visibility("hidden"))) BOOL pt_should_hide_sf_symbol_for_caller(const char *name, const void *caller) {
+    if (name == NULL || name[0] == '\0' || !ps_mi_is_app_bypass_caller(caller)) {
         return NO;
     }
-    return pt_is_post13_7_sf_symbol_name_cstr([name UTF8String]) ? YES : NO;
+    if (pt_is_compat13_7_active()) {
+        return pt_is_post13_7_sf_symbol_name_cstr(name) ? YES : NO;
+    }
+    if (pt_get_compat_version_clamp() == 0x00120300U) {
+        return pt_is_post18_3_sf_symbol_name_cstr(name) ? YES : NO;
+    }
+    return NO;
 }
 
 static BOOL ps_should_hide_sf_symbol(NSString *name, const void *caller) {
-    return pt_is_compat13_7_active() &&
-           ps_mi_is_app_bypass_caller(caller) &&
-           ps_is_post13_7_sf_symbol_name(name);
+    if (name == nil || name.length == 0) {
+        return NO;
+    }
+    return pt_should_hide_sf_symbol_for_caller([name UTF8String], caller);
 }
 
 #define PS_DEFINE_UIIMAGE_SF_HOOK_1(methodName)                                         \
@@ -2352,7 +3828,11 @@ PS_DEFINE_UIIMAGE_SF_HOOK_CFG(pm_ps_uiimage_systemImageNamed)
 + (UIImage *) pm_ps_uiimage_systemImageNamed:(NSString *)name
                                variableValue:(double)value
                            withConfiguration:(UIImageConfiguration *)configuration {
-    if (pt_is_compat13_7_active() && ps_mi_is_app_bypass_caller(__builtin_return_address(0))) {
+    const void *caller = __builtin_return_address(0);
+    if (pt_is_compat13_7_active() && ps_mi_is_app_bypass_caller(caller)) {
+        return nil;
+    }
+    if (ps_should_hide_sf_symbol(name, caller)) {
         return nil;
     }
     return [self pm_ps_uiimage_systemImageNamed:name variableValue:value withConfiguration:configuration];
@@ -2433,6 +3913,7 @@ static void ps_swizzle_methods_if_present(Class cls, const ps_mi_swz_pair_t *pai
 
 static os_unfair_lock s_audio_port_swizzle_lock = OS_UNFAIR_LOCK_INIT;
 static BOOL s_audio_port_hooks_installed = NO;
+static BOOL s_audio_channel_hooks_installed = NO;
 static BOOL s_audio_route_hooks_installed = NO;
 static BOOL s_audio_session_avail_hooks_installed = NO;
 static _Atomic bool s_audio_all_hooks_done = false;
@@ -2467,6 +3948,18 @@ __attribute__((visibility("hidden"))) void ps_install_audio_session_port_hooks(v
             s_audio_port_hooks_installed = YES;
         }
     }
+    if (!s_audio_channel_hooks_installed) {
+        Class chCls = objc_getClass("AVAudioSessionChannelDescription");
+        if (chCls != Nil) {
+            static const ps_mi_swz_pair_t kChannelHooks[] = {
+                { "owningPortUID", "pm_ps_audio_ch_owningPortUID", NO },
+                { "channelName", "pm_ps_audio_ch_channelName", NO },
+                { "description", "pm_ps_audio_ch_description", NO },
+            };
+            PS_SWIZZLE_PAIRS(chCls, kChannelHooks);
+            s_audio_channel_hooks_installed = YES;
+        }
+    }
     if (!s_audio_route_hooks_installed) {
         Class routeCls = objc_getClass("AVAudioSessionRouteDescription");
         if (routeCls != Nil) {
@@ -2484,12 +3977,18 @@ __attribute__((visibility("hidden"))) void ps_install_audio_session_port_hooks(v
         if (sessCls != Nil) {
             static const ps_mi_swz_pair_t kSessHooks[] = {
                 { "availableInputs", "pm_ps_avsession_availableInputs", NO },
+                { "overrideOutputAudioPort:error:", "pm_ps_avsession_overrideOutputAudioPort:error:", NO },
+                { "setCategory:error:", "pm_ps_avsession_setCategory:error:", NO },
+                { "setCategory:withOptions:error:", "pm_ps_avsession_setCategory:withOptions:error:", NO },
+                { "setCategory:mode:options:error:", "pm_ps_avsession_setCategory:mode:options:error:", NO },
+                { "sampleRate", "pm_ps_avsession_sampleRate", NO },
             };
             PS_SWIZZLE_PAIRS(sessCls, kSessHooks);
             s_audio_session_avail_hooks_installed = YES;
         }
     }
     BOOL audioAllDone = (s_audio_port_hooks_installed &&
+                         s_audio_channel_hooks_installed &&
                          s_audio_route_hooks_installed &&
                          s_audio_session_avail_hooks_installed);
     os_unfair_lock_unlock(&s_audio_port_swizzle_lock);
@@ -2528,6 +4027,8 @@ __attribute__((visibility("hidden"))) void ps_install_corehaptics_hooks_if_loade
         dispatch_once(&chOnce, ^{
             static const ps_mi_swz_pair_t kChHooks[] = {
                 { "capabilitiesForHardware", "pm_ps_ch_capabilitiesForHardware", YES },
+                { "initAndReturnError:", "pm_ps_ch_initAndReturnError:", NO },
+                { "initWithAudioSession:error:", "pm_ps_ch_initWithAudioSession:error:", NO },
                 { "startAndReturnError:", "pm_ps_ch_startAndReturnError:", NO },
                 { "startWithCompletionHandler:", "pm_ps_ch_startWithCompletionHandler:", NO },
             };
@@ -2557,6 +4058,8 @@ __attribute__((visibility("hidden"))) void ps_install_avcapture_hooks_if_loaded(
                 { "defaultDeviceWithMediaType:", "pm_ps_av_defaultDeviceWithMediaType:", YES },
                 { "defaultDeviceWithDeviceType:mediaType:position:", "pm_ps_av_defaultDeviceWithDeviceType:mediaType:position:", YES },
                 { "deviceWithUniqueID:", "pm_ps_av_deviceWithUniqueID:", YES },
+                { "authorizationStatusForMediaType:", "pm_ps_av_authorizationStatusForMediaType:", YES },
+                { "requestAccessForMediaType:completionHandler:", "pm_ps_av_requestAccessForMediaType:completionHandler:", YES },
             };
             PS_SWIZZLE_PAIRS(avCls, kAvDevClsHooks);
             ps_swizzle_capture_device_class(avCls);
@@ -2638,6 +4141,40 @@ __attribute__((visibility("hidden"))) void ps_install_app_attest_hooks_if_loaded
     }
 }
 
+static id (*s_orig_cui_vec8)(id, SEL, NSString *, double, NSInteger, NSInteger, NSInteger, NSInteger, double, NSString *) = NULL;
+static id (*s_orig_cui_vec9)(id, SEL, NSString *, double, NSInteger, NSInteger, NSInteger, NSInteger, double, NSString *, id) = NULL;
+static id (*s_orig_cui_vecCont)(id, SEL, NSString *, double, NSInteger, NSInteger, double, double, double, NSString *, id) = NULL;
+
+static id ps_hook_cui_vec8(id selfObj, SEL _cmd, NSString *name, double scale, NSInteger idiom, NSInteger dir,
+                           NSInteger gSize, NSInteger gWeight, double ptSize, NSString *appName) {
+    if (name.length > 0 && pt_should_hide_sf_symbol_for_caller([name UTF8String], __builtin_return_address(0))) {
+        return nil;
+    }
+    return (s_orig_cui_vec8 != NULL)
+        ? s_orig_cui_vec8(selfObj, _cmd, name, scale, idiom, dir, gSize, gWeight, ptSize, appName)
+        : nil;
+}
+
+static id ps_hook_cui_vec9(id selfObj, SEL _cmd, NSString *name, double scale, NSInteger idiom, NSInteger dir,
+                           NSInteger gSize, NSInteger gWeight, double ptSize, NSString *appName, id locale) {
+    if (name.length > 0 && pt_should_hide_sf_symbol_for_caller([name UTF8String], __builtin_return_address(0))) {
+        return nil;
+    }
+    return (s_orig_cui_vec9 != NULL)
+        ? s_orig_cui_vec9(selfObj, _cmd, name, scale, idiom, dir, gSize, gWeight, ptSize, appName, locale)
+        : nil;
+}
+
+static id ps_hook_cui_vecCont(id selfObj, SEL _cmd, NSString *name, double scale, NSInteger idiom, NSInteger dir,
+                              double cSize, double cWeight, double ptSize, NSString *appName, id locale) {
+    if (name.length > 0 && pt_should_hide_sf_symbol_for_caller([name UTF8String], __builtin_return_address(0))) {
+        return nil;
+    }
+    return (s_orig_cui_vecCont != NULL)
+        ? s_orig_cui_vecCont(selfObj, _cmd, name, scale, idiom, dir, cSize, cWeight, ptSize, appName, locale)
+        : nil;
+}
+
 __attribute__((visibility("hidden"))) void ps_install_uifont_hooks_if_loaded(void) {
     static _Atomic bool s_uifont_done = false;
     static _Atomic bool s_uifont_desc_done = false;
@@ -2675,7 +4212,47 @@ __attribute__((visibility("hidden"))) void ps_install_uifont_hooks_if_loaded(voi
                     ps_class_defines_instance_method(uiCtDescCls, matchSel)) {
                     ps_swizzle_instance_method(uiCtDescCls, matchSel, @selector(pm_ps_uictfontdesc_matchingFontDescriptorsWithMandatoryKeys:));
                 }
+                Class sampleDescCls = [[UIFontDescriptor fontDescriptorWithName:@"Helvetica" size:12.0] class];
+                Class fdClasses[4] = { descCls, ctDescCls, uiCtDescCls, sampleDescCls };
+                SEL objKeySel = sel_registerName("objectForKey:");
+                SEL fontAttrsSel = sel_registerName("fontAttributes");
+                for (size_t i = 0; i < 4; i++) {
+                    Class c = fdClasses[i];
+                    if (c == Nil) {
+                        continue;
+                    }
+                    if (ps_class_defines_instance_method(c, objKeySel)) {
+                        ps_swizzle_class_sel_storing_imp(&s_uifd_lock, &s_uifd_obj_for_key_dict, c,
+                                                         objKeySel, @selector(pm_ps_uifd_objectForKey:));
+                    }
+                    if (ps_class_defines_instance_method(c, fontAttrsSel)) {
+                        ps_swizzle_class_sel_storing_imp(&s_uifd_lock, &s_uifd_font_attrs_dict, c,
+                                                         fontAttrsSel, @selector(pm_ps_uifd_fontAttributes));
+                    }
+                }
                 atomic_store_explicit(&s_uifont_desc_done, true, memory_order_release);
+            });
+        }
+    }
+    static _Atomic bool s_cuicatalog_done = false;
+    if (!atomic_load_explicit(&s_cuicatalog_done, memory_order_acquire)) {
+        Class cuiCls = objc_getClass("CUICatalog");
+        if (cuiCls != Nil) {
+            static dispatch_once_t cuiOnce;
+            dispatch_once(&cuiOnce, ^{
+                ps_replace_imp_with_backup(
+                    cuiCls,
+                    sel_registerName("namedVectorGlyphWithName:scaleFactor:deviceIdiom:layoutDirection:glyphSize:glyphWeight:glyphPointSize:appearanceName:"),
+                    (IMP)ps_hook_cui_vec8, (IMP *)&s_orig_cui_vec8, NO);
+                ps_replace_imp_with_backup(
+                    cuiCls,
+                    sel_registerName("namedVectorGlyphWithName:scaleFactor:deviceIdiom:layoutDirection:glyphSize:glyphWeight:glyphPointSize:appearanceName:locale:"),
+                    (IMP)ps_hook_cui_vec9, (IMP *)&s_orig_cui_vec9, NO);
+                ps_replace_imp_with_backup(
+                    cuiCls,
+                    sel_registerName("namedVectorGlyphWithName:scaleFactor:deviceIdiom:layoutDirection:glyphContinuousSize:glyphContinuousWeight:glyphPointSize:appearanceName:locale:"),
+                    (IMP)ps_hook_cui_vecCont, (IMP *)&s_orig_cui_vecCont, NO);
+                atomic_store_explicit(&s_cuicatalog_done, true, memory_order_release);
             });
         }
     }
@@ -2693,6 +4270,7 @@ __attribute__((visibility("hidden"))) void ps_install_local_auth_hooks_if_loaded
                 static const ps_mi_swz_pair_t kLaCtxHooks[] = {
                     { "canEvaluatePolicy:error:", "pm_ps_la_canEvaluatePolicy:error:", NO },
                     { "evaluatePolicy:localizedReason:reply:", "pm_ps_la_evaluatePolicy:localizedReason:reply:", NO },
+                    { "evaluateAccessControl:operation:localizedReason:reply:", "pm_ps_la_evaluateAccessControl:operation:localizedReason:reply:", NO },
                     { "biometryType", "pm_ps_la_biometryType", NO },
                 };
                 PS_SWIZZLE_PAIRS(laCtxCls, kLaCtxHooks);
@@ -2745,6 +4323,7 @@ __attribute__((visibility("hidden"))) void ps_install_game_controller_hooks_if_l
             static dispatch_once_t gcOnce;
             dispatch_once(&gcOnce, ^{
                 static const ps_mi_swz_pair_t kGcCtrlHooks[] = {
+                    { "current", "pm_ps_gc_currentController", YES },
                     { "shouldMonitorBackgroundEvents", "pm_ps_gc_shouldMonitorBackgroundEvents", YES },
                     { "setShouldMonitorBackgroundEvents:", "pm_ps_gc_setShouldMonitorBackgroundEvents:", YES },
                     { "respondsToSelector:", "pm_ps_gc_respondsToSelector:", YES },

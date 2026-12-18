@@ -7,6 +7,8 @@
 #import "PTFSInternal.h"
 #import "PTDyldInternal.h"
 #import "PTEntitlementsInternal.h"
+#import "PTKernelABI.h"
+#include <fcntl.h>
 #include <grp.h>
 #include <notify.h>
 #include <pwd.h>
@@ -15,12 +17,27 @@
 #include <time.h>
 #include <utmpx.h>
 
+extern uid_t pt_orig_getuid(void) __asm__("_getuid");
+extern uid_t pt_orig_geteuid(void) __asm__("_geteuid");
+
+static uid_t pt_real_uid_cached(void) {
+    static _Atomic bool s_inited = false;
+    static _Atomic uid_t s_real_uid = 0;
+    if (!atomic_load_explicit(&s_inited, memory_order_acquire)) {
+        uid_t u = pt_orig_getuid();
+        atomic_store_explicit(&s_real_uid, u, memory_order_relaxed);
+        atomic_store_explicit(&s_inited, true, memory_order_release);
+        return u;
+    }
+    return atomic_load_explicit(&s_real_uid, memory_order_relaxed);
+}
+
 static inline BOOL pt_is_app_bypass_caller(const void *caller) {
     return pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(caller);
 }
 
 static inline BOOL pt_is_spoofed_uid(uid_t uid) {
-    return uid == getuid() || uid == 501;
+    return uid == pt_real_uid_cached() || uid == 501U;
 }
 
 static inline BOOL pt_is_hidden_gid(gid_t gid) {
@@ -45,13 +62,14 @@ static void pt_init_pw_tls_key(void) {
     pthread_key_create(&s_pw_tls_key, free);
 }
 
+static const char kPTMobilePasswdBlock[] = "mobile\0*\0Mobile User\0/var/mobile\0/usr/sbin/nologin";
+
 static void pt_fill_mobile_passwd_struct(uid_t uid, gid_t gid, struct passwd *pwd, char *buffer, size_t bufsize) {
-    static const char kBlock[] = "mobile\0*\0Mobile User\0/var/mobile\0/usr/sbin/nologin";
     memset(pwd, 0, sizeof(*pwd));
     pwd->pw_uid = uid;
     pwd->pw_gid = gid;
-    if (buffer != NULL && bufsize >= sizeof(kBlock)) {
-        memcpy(buffer, kBlock, sizeof(kBlock));
+    if (buffer != NULL && bufsize >= sizeof(kPTMobilePasswdBlock)) {
+        memcpy(buffer, kPTMobilePasswdBlock, sizeof(kPTMobilePasswdBlock));
         pwd->pw_name = buffer;
         pwd->pw_passwd = buffer + 7;
         pwd->pw_gecos = buffer + 9;
@@ -64,6 +82,26 @@ static void pt_fill_mobile_passwd_struct(uid_t uid, gid_t gid, struct passwd *pw
         pwd->pw_dir = (char *)"/var/mobile";
         pwd->pw_shell = (char *)"/usr/sbin/nologin";
     }
+}
+
+static int pt_fill_mobile_passwd_struct_r(uid_t uid,
+                                          gid_t gid,
+                                          struct passwd *pwd,
+                                          char *buffer,
+                                          size_t bufsize,
+                                          struct passwd **result) {
+    if (result != NULL) {
+        *result = NULL;
+    }
+    if (pwd == NULL || result == NULL) {
+        return EINVAL;
+    }
+    if (buffer == NULL || bufsize < sizeof(kPTMobilePasswdBlock)) {
+        return ERANGE;
+    }
+    pt_fill_mobile_passwd_struct(uid, gid, pwd, buffer, bufsize);
+    *result = pwd;
+    return 0;
 }
 
 static struct passwd *pt_get_mobile_tls_passwd(uid_t uid, gid_t gid) {
@@ -91,7 +129,7 @@ static BOOL pt_matches_host_username(const char *login) {
             return YES;
         }
     }
-    struct passwd *self_pw = getpwuid(getuid());
+    struct passwd *self_pw = getpwuid(pt_real_uid_cached());
     if (self_pw != NULL && self_pw->pw_name != NULL && strcmp(login, self_pw->pw_name) == 0) {
         return YES;
     }
@@ -102,45 +140,101 @@ __attribute__((visibility("hidden"))) gid_t pt_map_spoofed_gid(gid_t raw_gid) {
     return (pt_is_bypass_enabled() && raw_gid == 20) ? (gid_t)501 : raw_gid;
 }
 
-static struct passwd *pt_getpwuid(uid_t uid) {
-    struct passwd *real_pw = getpwuid(uid);
-    if (real_pw != NULL &&
-        pt_is_spoofed_uid(uid) &&
-        pt_is_app_bypass_caller(__builtin_return_address(0))) {
-        gid_t mapped_gid = pt_map_spoofed_gid(real_pw->pw_gid);
-        struct passwd *pw_buf = pt_get_mobile_tls_passwd(real_pw->pw_uid, mapped_gid);
-        if (pw_buf != NULL) {
-            pw_buf->pw_change = real_pw->pw_change;
-            pw_buf->pw_class = real_pw->pw_class;
-            pw_buf->pw_expire = real_pw->pw_expire;
-            return pw_buf;
-        }
+__attribute__((visibility("hidden"))) uid_t pt_map_spoofed_uid(uid_t raw_uid) {
+    uid_t real_uid = pt_real_uid_cached();
+    return (pt_is_bypass_enabled() && raw_uid == real_uid && real_uid >= 500U) ? (uid_t)501 : raw_uid;
+}
+
+__attribute__((visibility("hidden"))) uid_t pt_getuid_with_caller(const void *caller) {
+    uid_t u = pt_orig_getuid();
+    return pt_is_app_bypass_caller(caller) ? pt_map_spoofed_uid(u) : u;
+}
+
+static uid_t pt_getuid(void) {
+    return pt_getuid_with_caller(__builtin_return_address(0));
+}
+
+__attribute__((visibility("hidden"))) uid_t pt_geteuid_with_caller(const void *caller) {
+    uid_t u = pt_orig_geteuid();
+    return pt_is_app_bypass_caller(caller) ? pt_map_spoofed_uid(u) : u;
+}
+
+static uid_t pt_geteuid(void) {
+    return pt_geteuid_with_caller(__builtin_return_address(0));
+}
+
+static BOOL pt_is_hidden_host_user_passwd(const struct passwd *pw) {
+    if (pw == NULL) {
+        return NO;
     }
-    return real_pw;
+    if (pw->pw_name != NULL && pt_matches_host_username(pw->pw_name)) {
+        return YES;
+    }
+    if (pw->pw_dir != NULL && strncmp(pw->pw_dir, "/Users/", 7) == 0) {
+        return YES;
+    }
+    return NO;
+}
+
+static struct passwd *pt_getpwuid(uid_t uid) {
+    if (pt_is_app_bypass_caller(__builtin_return_address(0))) {
+        if (uid == 501U) {
+            return pt_get_mobile_tls_passwd(501U, pt_map_spoofed_gid(getgid()));
+        }
+        struct passwd *real_pw = getpwuid(uid);
+        if (uid >= 500U && pt_is_hidden_host_user_passwd(real_pw)) {
+            return NULL;
+        }
+        return real_pw;
+    }
+    return getpwuid(uid);
 }
 
 static int pt_getpwuid_r(uid_t uid, struct passwd *pwd, char *buffer, size_t bufsize, struct passwd **result) {
-    int rc = getpwuid_r(uid, pwd, buffer, bufsize, result);
-    if (rc == 0 && pwd != NULL && result != NULL && *result != NULL &&
-        pt_is_spoofed_uid(uid) &&
-        pt_is_app_bypass_caller(__builtin_return_address(0))) {
-        gid_t mapped_gid = pt_map_spoofed_gid(pwd->pw_gid);
-        pt_fill_mobile_passwd_struct(pwd->pw_uid, mapped_gid, pwd, buffer, bufsize);
+    if (pt_is_app_bypass_caller(__builtin_return_address(0))) {
+        if (uid == 501U) {
+            return pt_fill_mobile_passwd_struct_r(501U, pt_map_spoofed_gid(getgid()), pwd, buffer, bufsize, result);
+        }
+        int rc = getpwuid_r(uid, pwd, buffer, bufsize, result);
+        if (rc == ERANGE && uid >= 500U) {
+            struct passwd scratch_pw;
+            char scratch_buf[2048];
+            struct passwd *scratch_res = NULL;
+            if (getpwuid_r(uid, &scratch_pw, scratch_buf, sizeof(scratch_buf), &scratch_res) == 0 &&
+                scratch_res != NULL &&
+                pt_is_hidden_host_user_passwd(scratch_res)) {
+                if (result != NULL) {
+                    *result = NULL;
+                }
+                return 0;
+            }
+        }
+        if (rc == 0 && uid >= 500U && result != NULL && *result != NULL &&
+            pt_is_hidden_host_user_passwd(*result)) {
+            *result = NULL;
+            return 0;
+        }
+        return rc;
     }
-    return rc;
+    return getpwuid_r(uid, pwd, buffer, bufsize, result);
 }
 
 static struct passwd *pt_getpwnam(const char *login) {
     if (login != NULL && pt_is_app_bypass_caller(__builtin_return_address(0))) {
         if (strcmp(login, "mobile") == 0) {
             gid_t mapped_gid = pt_map_spoofed_gid(getgid());
-            struct passwd *pw_buf = pt_get_mobile_tls_passwd(getuid(), mapped_gid);
+            struct passwd *pw_buf = pt_get_mobile_tls_passwd(pt_map_spoofed_uid(pt_real_uid_cached()), mapped_gid);
             if (pw_buf != NULL) {
                 return pw_buf;
             }
         } else if (pt_matches_host_username(login)) {
             return NULL;
         }
+        struct passwd *pw = getpwnam(login);
+        if (pw != NULL && pt_is_hidden_host_user_passwd(pw)) {
+            return NULL;
+        }
+        return pw;
     }
     return getpwnam(login);
 }
@@ -148,13 +242,8 @@ static struct passwd *pt_getpwnam(const char *login) {
 static int pt_getpwnam_r(const char *login, struct passwd *pwd, char *buffer, size_t bufsize, struct passwd **result) {
     if (login != NULL && pt_is_app_bypass_caller(__builtin_return_address(0))) {
         if (strcmp(login, "mobile") == 0) {
-            if (pwd == NULL || result == NULL) {
-                return EINVAL;
-            }
-            gid_t mapped_gid = pt_map_spoofed_gid(getgid());
-            pt_fill_mobile_passwd_struct(getuid(), mapped_gid, pwd, buffer, bufsize);
-            *result = pwd;
-            return 0;
+            return pt_fill_mobile_passwd_struct_r(
+                pt_map_spoofed_uid(pt_real_uid_cached()), pt_map_spoofed_gid(getgid()), pwd, buffer, bufsize, result);
         }
         if (pt_matches_host_username(login)) {
             if (result != NULL) {
@@ -162,6 +251,25 @@ static int pt_getpwnam_r(const char *login, struct passwd *pwd, char *buffer, si
             }
             return 0;
         }
+        int rc = getpwnam_r(login, pwd, buffer, bufsize, result);
+        if (rc == ERANGE) {
+            struct passwd scratch_pw;
+            char scratch_buf[2048];
+            struct passwd *scratch_res = NULL;
+            if (getpwnam_r(login, &scratch_pw, scratch_buf, sizeof(scratch_buf), &scratch_res) == 0 &&
+                scratch_res != NULL &&
+                pt_is_hidden_host_user_passwd(scratch_res)) {
+                if (result != NULL) {
+                    *result = NULL;
+                }
+                return 0;
+            }
+        }
+        if (rc == 0 && result != NULL && *result != NULL && pt_is_hidden_host_user_passwd(*result)) {
+            *result = NULL;
+            return 0;
+        }
+        return rc;
     }
     return getpwnam_r(login, pwd, buffer, bufsize, result);
 }
@@ -199,9 +307,18 @@ static NSString *pt_NSFullUserName(void) {
 }
 
 static char *pt_user_from_uid(uid_t uid, int nouser) {
-    if (pt_is_spoofed_uid(uid) &&
-        pt_is_app_bypass_caller(__builtin_return_address(0))) {
-        return (char *)"mobile";
+    if (pt_is_app_bypass_caller(__builtin_return_address(0))) {
+        if (uid == 501U) {
+            return (char *)"mobile";
+        }
+        if (uid >= 500U && pt_is_hidden_host_user_passwd(getpwuid(uid))) {
+            if (nouser != 0) {
+                return NULL;
+            }
+            static _Thread_local char tls_uid_num[16];
+            snprintf(tls_uid_num, sizeof(tls_uid_num), "%u", (unsigned int)uid);
+            return tls_uid_num;
+        }
     }
     return user_from_uid(uid, nouser);
 }
@@ -297,6 +414,8 @@ static int pt_getgroups_darwin_extsn(int gidsetsize, gid_t grouplist[]) {
 extern int32_t pt_orig_getgrouplist_2(const char *name, gid_t basegid, gid_t **groups) __asm__("_getgrouplist_2") __attribute__((weak_import));
 extern char *pt_orig_group_from_gid(gid_t gid, int nogroup) __asm__("_group_from_gid") __attribute__((weak_import));
 extern struct passwd *pt_orig_getpwent(void) __asm__("_getpwent") __attribute__((weak_import));
+extern void pt_orig_setpwent(void) __asm__("_setpwent") __attribute__((weak_import));
+extern void pt_orig_endpwent(void) __asm__("_endpwent") __attribute__((weak_import));
 extern struct group *pt_orig_getgrent(void) __asm__("_getgrent") __attribute__((weak_import));
 extern void pt_orig_setgrent(void) __asm__("_setgrent") __attribute__((weak_import));
 extern void pt_orig_endgrent(void) __asm__("_endgrent") __attribute__((weak_import));
@@ -499,6 +618,22 @@ static char *pt_group_from_gid(gid_t gid, int nogroup) {
     return (&pt_orig_group_from_gid != NULL) ? pt_orig_group_from_gid(gid, nogroup) : NULL;
 }
 
+static _Thread_local bool s_tls_emitted_mobile_pwent = false;
+
+static void pt_setpwent(void) {
+    s_tls_emitted_mobile_pwent = false;
+    if (&pt_orig_setpwent != NULL) {
+        pt_orig_setpwent();
+    }
+}
+
+static void pt_endpwent(void) {
+    s_tls_emitted_mobile_pwent = false;
+    if (&pt_orig_endpwent != NULL) {
+        pt_orig_endpwent();
+    }
+}
+
 static struct passwd *pt_getpwent(void) {
     if (&pt_orig_getpwent == NULL) {
         return NULL;
@@ -507,17 +642,20 @@ static struct passwd *pt_getpwent(void) {
         pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
         return pt_orig_getpwent();
     }
-    uid_t self_uid = getuid();
+    uid_t self_uid = pt_real_uid_cached();
     for (int guard = 0; guard < 1024; guard++) {
         struct passwd *pw = pt_orig_getpwent();
         if (pw == NULL) {
             return NULL;
         }
-        if (pw->pw_uid == self_uid || pw->pw_uid == 501) {
-            return pt_get_mobile_tls_passwd(pw->pw_uid, pt_map_spoofed_gid(pw->pw_gid));
+        if (pw->pw_uid == self_uid || pw->pw_uid == 501U) {
+            if (s_tls_emitted_mobile_pwent) {
+                continue;
+            }
+            s_tls_emitted_mobile_pwent = true;
+            return pt_get_mobile_tls_passwd(501U, pt_map_spoofed_gid(pw->pw_gid));
         }
-        if (pt_matches_host_username(pw->pw_name) ||
-            (pw->pw_dir != NULL && strncmp(pw->pw_dir, "/Users/", 7) == 0)) {
+        if (pt_is_hidden_host_user_passwd(pw)) {
             continue;
         }
         return pw;
@@ -581,9 +719,9 @@ static struct passwd *pt_getpwuuid(uuid_t uu) {
     struct passwd *pw = pt_orig_getpwuuid(uu);
     if (pw != NULL && pt_is_app_bypass_caller(__builtin_return_address(0))) {
         if (pt_is_spoofed_uid(pw->pw_uid)) {
-            return pt_get_mobile_tls_passwd(pw->pw_uid, pt_map_spoofed_gid(pw->pw_gid));
+            return pt_get_mobile_tls_passwd(pt_map_spoofed_uid(pw->pw_uid), pt_map_spoofed_gid(pw->pw_gid));
         }
-        if (pt_matches_host_username(pw->pw_name)) {
+        if (pt_is_hidden_host_user_passwd(pw)) {
             return NULL;
         }
     }
@@ -595,12 +733,28 @@ static int pt_getpwuuid_r(uuid_t uu, struct passwd *pwd, char *buffer, size_t bu
         return ENOSYS;
     }
     int rc = pt_orig_getpwuuid_r(uu, pwd, buffer, bufsize, result);
-    if (rc == 0 && pwd != NULL && result != NULL && *result != NULL &&
-        pt_is_app_bypass_caller(__builtin_return_address(0))) {
-        if (pt_is_spoofed_uid(pwd->pw_uid)) {
-            pt_fill_mobile_passwd_struct(pwd->pw_uid, pt_map_spoofed_gid(pwd->pw_gid), pwd, buffer, bufsize);
-        } else if (pt_matches_host_username(pwd->pw_name)) {
-            *result = NULL;
+    if (pt_is_app_bypass_caller(__builtin_return_address(0))) {
+        if (rc == ERANGE) {
+            struct passwd scratch_pw;
+            char scratch_buf[2048];
+            struct passwd *scratch_res = NULL;
+            if (pt_orig_getpwuuid_r(uu, &scratch_pw, scratch_buf, sizeof(scratch_buf), &scratch_res) == 0 &&
+                scratch_res != NULL &&
+                !pt_is_spoofed_uid(scratch_res->pw_uid) &&
+                pt_is_hidden_host_user_passwd(scratch_res)) {
+                if (result != NULL) {
+                    *result = NULL;
+                }
+                return 0;
+            }
+        }
+        if (rc == 0 && pwd != NULL && result != NULL && *result != NULL) {
+            if (pt_is_spoofed_uid(pwd->pw_uid)) {
+                return pt_fill_mobile_passwd_struct_r(
+                    pt_map_spoofed_uid(pwd->pw_uid), pt_map_spoofed_gid(pwd->pw_gid), pwd, buffer, bufsize, result);
+            } else if (pt_is_hidden_host_user_passwd(pwd)) {
+                *result = NULL;
+            }
         }
     }
     return rc;
@@ -647,7 +801,9 @@ extern struct utmpx *pt_orig_getutxid(const struct utmpx *) __asm__("_getutxid")
 extern struct utmpx *pt_orig_getutxline(const struct utmpx *) __asm__("_getutxline") __attribute__((weak_import));
 extern int pt_orig_gethostuuid(uuid_t, const struct timespec *) __asm__("_gethostuuid") __attribute__((weak_import));
 extern int pt_orig_getauid(void *) __asm__("_getauid") __attribute__((weak_import));
+extern int pt_orig_getaudit(void *) __asm__("_getaudit") __attribute__((weak_import));
 extern int pt_orig_getaudit_addr(void *, int) __asm__("_getaudit_addr") __attribute__((weak_import));
+extern mach_port_name_t pt_orig_audit_session_self(void) __asm__("_audit_session_self") __attribute__((weak_import));
 
 #define PT_DEF_UTX_HOOK(name, params, args) \
 static struct utmpx *pt_##name params { \
@@ -687,11 +843,32 @@ PT_DEF_EPERM_WEAK_HOOK(getauid,
                        (void *auid),
                        (auid),
                        (auid, __builtin_return_address(0)))
+PT_DEF_EPERM_WEAK_HOOK(getaudit,
+                       (void *auinfo, const void *caller),
+                       (void *auinfo),
+                       (auinfo),
+                       (auinfo, __builtin_return_address(0)))
 PT_DEF_EPERM_WEAK_HOOK(getaudit_addr,
                        (void *auinfo, int length, const void *caller),
                        (void *auinfo, int length),
                        (auinfo, length),
                        (auinfo, length, __builtin_return_address(0)))
+
+__attribute__((visibility("hidden"))) mach_port_name_t pt_audit_session_self_with_caller(const void *caller) {
+    if (pt_is_app_bypass_caller(caller)) {
+        errno = EPERM;
+        return MACH_PORT_NULL;
+    }
+    if (&pt_orig_audit_session_self != NULL) {
+        return pt_orig_audit_session_self();
+    }
+    errno = ENOSYS;
+    return MACH_PORT_NULL;
+}
+
+static mach_port_name_t pt_audit_session_self(void) {
+    return pt_audit_session_self_with_caller(__builtin_return_address(0));
+}
 
 #ifndef PT_KEVENT_FLAG_IMMEDIATE
 #define PT_KEVENT_FLAG_IMMEDIATE 0x000001U
@@ -1330,6 +1507,11 @@ static int pt_isatty(int fd) {
     if (pt_is_bypass_enabled() &&
         !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0)) &&
         fd >= 0 && fd <= 2) {
+        if (fcntl(fd, F_GETFD) < 0) {
+            errno = EBADF;
+            return 0;
+        }
+        errno = ENOTTY;
         return 0;
     }
     return isatty(fd);
@@ -1538,7 +1720,26 @@ static int pt_responsibility_get_responsible_for_pid(pid_t pid,
     return -1;
 }
 
-PT_DEF_RESP_SELF_PID_HOOK(int64_t, responsibility_get_uniqueid_responsible_for_pid)
+static int64_t pt_responsibility_get_uniqueid_responsible_for_pid(pid_t pid) {
+    if (pt_is_app_bypass_caller(__builtin_return_address(0))) {
+        pid_t self_pid = getpid();
+        if (pid == 0 || pid == self_pid) {
+            struct proc_uniqidentifierinfo uinfo;
+            memset(&uinfo, 0, sizeof(uinfo));
+            if (proc_pidinfo(self_pid, PROC_PIDUNIQIDENTIFIERINFO, 0, &uinfo, sizeof(uinfo)) == (int)sizeof(uinfo)) {
+                return (int64_t)uinfo.p_uniqueid;
+            }
+            return (int64_t)self_pid;
+        }
+        errno = ESRCH;
+        return -1;
+    }
+    if (&pt_orig_responsibility_get_uniqueid_responsible_for_pid != NULL) {
+        return pt_orig_responsibility_get_uniqueid_responsible_for_pid(pid);
+    }
+    errno = ENOSYS;
+    return -1;
+}
 
 static void *pt_responsibility_get_attribution_for_audittoken(const audit_token_t *token,
                                                               const void *a1,
@@ -1565,12 +1766,11 @@ static int pt_responsibility_get_responsible_audit_token_for_audit_token(const a
             return -1;
         }
         *out_token = *in_token;
-        if (out_token->val[2] == 20U) {
-            out_token->val[2] = 501U;
-        }
-        if (out_token->val[4] == 20U) {
-            out_token->val[4] = 501U;
-        }
+        out_token->val[0] = pt_map_spoofed_uid(out_token->val[0]);
+        out_token->val[1] = pt_map_spoofed_uid(out_token->val[1]);
+        out_token->val[2] = pt_map_spoofed_gid(out_token->val[2]);
+        out_token->val[3] = pt_map_spoofed_uid(out_token->val[3]);
+        out_token->val[4] = pt_map_spoofed_gid(out_token->val[4]);
         return 0;
     }
     typedef int (*fn_t)(const audit_token_t *, audit_token_t *);
@@ -1748,10 +1948,14 @@ PT_INTERPOSE_WEAK_NAMED(pt_getutxid, pt_orig_getutxid, "getutxid")
 PT_INTERPOSE_WEAK_NAMED(pt_getutxline, pt_orig_getutxline, "getutxline")
 PT_INTERPOSE_WEAK_NAMED(pt_gethostuuid, pt_orig_gethostuuid, "gethostuuid")
 PT_INTERPOSE_WEAK_NAMED(pt_getauid, pt_orig_getauid, "getauid")
+PT_INTERPOSE_WEAK_NAMED(pt_getaudit, pt_orig_getaudit, "getaudit")
 PT_INTERPOSE_WEAK_NAMED(pt_getaudit_addr, pt_orig_getaudit_addr, "getaudit_addr")
+PT_INTERPOSE_WEAK_NAMED(pt_audit_session_self, pt_orig_audit_session_self, "audit_session_self")
 PT_INTERPOSE_WEAK_NAMED(pt_kevent_qos, pt_orig_kevent_qos, "kevent_qos")
 PT_INTERPOSE_WEAK_NAMED(pt_kevent_id, pt_orig_kevent_id, "kevent_id")
 PT_INTERPOSE(pt_gethostname, gethostname)
+PT_INTERPOSE(pt_getuid, getuid)
+PT_INTERPOSE(pt_geteuid, geteuid)
 PT_INTERPOSE(pt_getgid, getgid)
 PT_INTERPOSE(pt_getegid, getegid)
 PT_INTERPOSE(pt_getgroups, getgroups)
@@ -1759,6 +1963,8 @@ PT_DLSYM_ONLY("getgroups$DARWIN_EXTSN", pt_getgroups_darwin_extsn)
 PT_INTERPOSE_WEAK_NAMED(pt_getgrouplist_2, pt_orig_getgrouplist_2, "getgrouplist_2")
 PT_INTERPOSE_WEAK_NAMED(pt_group_from_gid, pt_orig_group_from_gid, "group_from_gid")
 PT_INTERPOSE_WEAK_NAMED(pt_getpwent, pt_orig_getpwent, "getpwent")
+PT_INTERPOSE_WEAK_NAMED(pt_setpwent, pt_orig_setpwent, "setpwent")
+PT_INTERPOSE_WEAK_NAMED(pt_endpwent, pt_orig_endpwent, "endpwent")
 PT_INTERPOSE_WEAK_NAMED(pt_getgrent, pt_orig_getgrent, "getgrent")
 PT_INTERPOSE_WEAK_NAMED(pt_setgrent, pt_orig_setgrent, "setgrent")
 PT_INTERPOSE_WEAK_NAMED(pt_endgrent, pt_orig_endgrent, "endgrent")

@@ -32,7 +32,6 @@ extern int guarded_close_np(int fd, const uint64_t *guard) __attribute__((weak_i
 static dispatch_queue_t s_cub_io_queue = nil;
 static NSHashTable<UIWindow *> *s_cub_observed_windows = nil;
 static NSMapTable<NSString *, id> *s_cub_node_cache = nil;
-static NSMutableArray<UIWindow *> *s_cub_cached_windows = nil;
 static NSMutableArray *s_cub_win_observers = nil;
 static _Atomic double s_cub_last_width = 0.0;
 static _Atomic double s_cub_last_height = 0.0;
@@ -593,10 +592,6 @@ static NSArray<UIWindow *> *cub_collect_windows_on_main(void) {
 #pragma clang diagnostic pop
     }
     cub_append_visible_windows(s_cub_observed_windows, seen, windows);
-    if (s_cub_cached_windows == nil) {
-        s_cub_cached_windows = [NSMutableArray array];
-    }
-    [s_cub_cached_windows setArray:windows];
     return windows;
 }
 
@@ -1784,7 +1779,7 @@ __attribute__((constructor)) static void cub_bootstrap(void) {
                                       usingBlock:^(NSNotification *note) { cub_record_observed_window(note); }]];
     }
 
-    s_cub_io_queue = dispatch_queue_create("com.apple.uikit.axbridge", DISPATCH_QUEUE_SERIAL);
+    s_cub_io_queue = dispatch_queue_create("com.apple.uikit.accessibility.internal", DISPATCH_QUEUE_SERIAL);
     dispatch_async(s_cub_io_queue, ^{
         @autoreleasepool {
             cub_run_connection_loop(port, token, bundleID);

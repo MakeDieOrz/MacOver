@@ -357,6 +357,8 @@
 		AA71A1922F00000C00623C15 /* PTArm64StubMath.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = PTArm64StubMath.h; sourceTree = "<group>"; };
 		AA71A1942F00000C00623C15 /* PTCodeSignParser.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = PTCodeSignParser.h; sourceTree = "<group>"; };
 		AA71A1962F00000C00623C15 /* PTDetectionRules.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = PTDetectionRules.h; sourceTree = "<group>"; };
+		AA71D1012F00002000623C15 /* PTSFSymbols13Allowlist.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = PTSFSymbols13Allowlist.h; sourceTree = "<group>"; };
+		AA71A1A02F00000C00623C15 /* PTSFSymbolsPost18_3Denylist.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = PTSFSymbolsPost18_3Denylist.h; sourceTree = "<group>"; };
 		AA71D0012F00002000623C15 /* PTMetalLibRewriter.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = PTMetalLibRewriter.h; sourceTree = "<group>"; };
 		AA71A1982F00000C00623C15 /* PTArm64StubMath.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = PTArm64StubMath.c; sourceTree = "<group>"; };
 		AA71A19A2F00000C00623C15 /* PTCodeSignParser.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.c; path = PTCodeSignParser.c; sourceTree = "<group>"; };
@@ -810,6 +812,8 @@
 				AA71A1922F00000C00623C15 /* PTArm64StubMath.h */,
 				AA71A1942F00000C00623C15 /* PTCodeSignParser.h */,
 				AA71A1962F00000C00623C15 /* PTDetectionRules.h */,
+				AA71D1012F00002000623C15 /* PTSFSymbols13Allowlist.h */,
+				AA71A1A02F00000C00623C15 /* PTSFSymbolsPost18_3Denylist.h */,
 				AA71D0012F00002000623C15 /* PTMetalLibRewriter.h */,
 				AA71A2202F00000E00623C15 /* PTTelemetryShm.h */,
 				AA71E0012F00003000623C15 /* PTSyntheticInputShm.h */,
@@ -1372,6 +1376,7 @@
 				"$(SRCROOT)/PlayTools/Subsystems/PTTelemetryShm.h",
 				"$(SRCROOT)/PlayTools/Subsystems/PTSyntheticInputShm.h",
 				"$(SRCROOT)/PlayTools/Subsystems/PTSFSymbols13Allowlist.h",
+				"$(SRCROOT)/PlayTools/Subsystems/PTSFSymbolsPost18_3Denylist.h",
 				"$(SRCROOT)/PlayTools/Subsystems/PTCommon.h",
 				"$(SRCROOT)/PlayTools/Subsystems/PTDyldInternal.h",
 				"$(SRCROOT)/PlayTools/Subsystems/PTEntitlementsInternal.h",

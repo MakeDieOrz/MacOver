@@ -237,14 +237,23 @@ final class Keymapping: @unchecked Sendable {
             let targetDefault = rebasedKeymapURL(for: config.defaultKm) ?? defaultURL
             if let defaultKmIdx = orderedKeymapURLs.firstIndex(of: targetDefault) {
                 keymapIdx = defaultKmIdx
-            } else if targetDefault == defaultURL || isRegularFileNoFollowLocked(at: targetDefault) {
+            } else if isRegularFileNoFollowLocked(at: targetDefault) {
+                orderedKeymapURLs.append(targetDefault)
+                _ = getKeymapLocked(path: targetDefault)
+                keymapIdx = orderedKeymapURLs.firstIndex(of: targetDefault) ?? 0
+            } else if targetDefault == defaultURL {
                 let fallback = KeymappingData(bundleIdentifier: bundleIdentifier)
                 setKeymapLocked(path: targetDefault, map: fallback)
                 keymapIdx = orderedKeymapURLs.firstIndex(of: targetDefault) ?? 0
             } else {
                 if !orderedKeymapURLs.contains(defaultURL) {
-                    let fallback = KeymappingData(bundleIdentifier: bundleIdentifier)
-                    setKeymapLocked(path: defaultURL, map: fallback)
+                    if isRegularFileNoFollowLocked(at: defaultURL) {
+                        orderedKeymapURLs.append(defaultURL)
+                        _ = getKeymapLocked(path: defaultURL)
+                    } else {
+                        let fallback = KeymappingData(bundleIdentifier: bundleIdentifier)
+                        setKeymapLocked(path: defaultURL, map: fallback)
+                    }
                 }
                 keymapIdx = orderedKeymapURLs.firstIndex(of: defaultURL) ?? 0
             }

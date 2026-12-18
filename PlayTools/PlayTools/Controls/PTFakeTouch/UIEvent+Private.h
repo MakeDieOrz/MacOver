@@ -12,5 +12,7 @@
 
 - (void)_addTouch:(UITouch *)touch forDelayedDelivery:(BOOL)delayed;
 - (void)_clearTouches;
+- (void)_setHIDEvent:(void *)event;
+- (void)_setTimestamp:(NSTimeInterval)timestamp;
 
 @end

@@ -66,36 +66,102 @@ BOOL pt_other_threads_may_be_suspended(void) {
     return atomic_load_explicit(&s_pt_suspended_other_threads, memory_order_acquire) > 0U;
 }
 
-static void pt_dec_suspended_other_threads(void) {
-    uint32_t cur = atomic_load_explicit(&s_pt_suspended_other_threads, memory_order_acquire);
-    while (cur > 0U &&
-           !atomic_compare_exchange_weak_explicit(&s_pt_suspended_other_threads,
-                                                  &cur,
-                                                  cur - 1U,
-                                                  memory_order_acq_rel,
-                                                  memory_order_acquire)) {
+static os_unfair_lock s_suspended_threads_lock = OS_UNFAIR_LOCK_INIT;
+#define PT_SUSPENDED_THREADS_CAP 256U
+typedef struct {
+    thread_act_t port;
+    uint32_t count;
+} pt_suspended_thread_slot_t;
+static pt_suspended_thread_slot_t s_suspended_thread_slots[PT_SUSPENDED_THREADS_CAP] = {0};
+
+static void pt_recount_suspended_threads_locked(void) {
+    uint32_t total = 0U;
+    mach_port_t self_task = mach_task_self();
+    for (size_t i = 0; i < PT_SUSPENDED_THREADS_CAP; i++) {
+        if (s_suspended_thread_slots[i].count == 0U) {
+            continue;
+        }
+        mach_port_type_t ptype = 0;
+        if (mach_port_type(self_task, s_suspended_thread_slots[i].port, &ptype) != KERN_SUCCESS ||
+            (ptype & MACH_PORT_TYPE_DEAD_NAME) != 0 ||
+            (ptype & MACH_PORT_TYPE_SEND) == 0) {
+            s_suspended_thread_slots[i].port = MACH_PORT_NULL;
+            s_suspended_thread_slots[i].count = 0U;
+            continue;
+        }
+        total += s_suspended_thread_slots[i].count;
     }
+    atomic_store_explicit(&s_pt_suspended_other_threads, total, memory_order_release);
+}
+
+static void pt_track_suspended_thread(thread_act_t target_act, int delta, BOOL remove_all) {
+    if (!MACH_PORT_VALID(target_act)) {
+        return;
+    }
+    os_unfair_lock_lock(&s_suspended_threads_lock);
+    ssize_t match = -1;
+    ssize_t free_idx = -1;
+    for (size_t i = 0; i < PT_SUSPENDED_THREADS_CAP; i++) {
+        if (s_suspended_thread_slots[i].count == 0U) {
+            if (free_idx < 0) {
+                free_idx = (ssize_t)i;
+            }
+        } else if (s_suspended_thread_slots[i].port == target_act) {
+            match = (ssize_t)i;
+            break;
+        }
+    }
+    if (match >= 0) {
+        if (remove_all) {
+            s_suspended_thread_slots[match].port = MACH_PORT_NULL;
+            s_suspended_thread_slots[match].count = 0U;
+        } else if (delta > 0) {
+            s_suspended_thread_slots[match].count++;
+        } else if (delta < 0) {
+            if (s_suspended_thread_slots[match].count > 0U) {
+                s_suspended_thread_slots[match].count--;
+            }
+            if (s_suspended_thread_slots[match].count == 0U) {
+                s_suspended_thread_slots[match].port = MACH_PORT_NULL;
+            }
+        }
+    } else if (!remove_all && delta > 0 && free_idx >= 0) {
+        s_suspended_thread_slots[free_idx].port = target_act;
+        s_suspended_thread_slots[free_idx].count = 1U;
+    }
+    pt_recount_suspended_threads_locked();
+    os_unfair_lock_unlock(&s_suspended_threads_lock);
 }
 
 static kern_return_t pt_thread_suspend(thread_act_t target_act) {
-    BOOL is_other = (target_act != MACH_PORT_NULL && target_act != mach_thread_self());
+    thread_act_t self_thr = pthread_mach_thread_np(pthread_self());
+    BOOL is_other = (MACH_PORT_VALID(target_act) && target_act != self_thr);
     if (is_other) {
-        atomic_fetch_add_explicit(&s_pt_suspended_other_threads, 1U, memory_order_acq_rel);
+        pt_track_suspended_thread(target_act, +1, NO);
     }
     kern_return_t kr = thread_suspend(target_act);
     if (is_other && kr != KERN_SUCCESS) {
-        pt_dec_suspended_other_threads();
+        pt_track_suspended_thread(target_act, -1, NO);
     }
     return kr;
 }
 
 static kern_return_t pt_thread_resume(thread_act_t target_act) {
-    BOOL is_other = (target_act != MACH_PORT_NULL && target_act != mach_thread_self());
+    thread_act_t self_thr = pthread_mach_thread_np(pthread_self());
+    BOOL is_other = (MACH_PORT_VALID(target_act) && target_act != self_thr);
     kern_return_t kr = thread_resume(target_act);
     if (is_other && kr == KERN_SUCCESS) {
-        pt_dec_suspended_other_threads();
+        pt_track_suspended_thread(target_act, -1, NO);
     }
     return kr;
+}
+
+static kern_return_t pt_thread_terminate(thread_act_t target_act) {
+    thread_act_t self_thr = pthread_mach_thread_np(pthread_self());
+    if (MACH_PORT_VALID(target_act) && target_act != self_thr) {
+        pt_track_suspended_thread(target_act, 0, YES);
+    }
+    return thread_terminate(target_act);
 }
 static uint64_t s_shadow_dyld_reg_gen = UINT64_MAX;
 static void *s_shadow_dyld_retired_bufs[PT_SHADOW_DYLD_RETIRED_CAP] = {0};
@@ -149,10 +215,11 @@ static inline uint64_t pt_scale_vm_page_count64(uint64_t count, uint64_t spoof_p
 } while (0)
 
 static BOOL pt_vm_stats_calc_pages(natural_t f, natural_t a, natural_t i, natural_t w,
+                                   uint64_t extra_pages,
                                    uint64_t *out_spoof, uint64_t *out_total) {
     uint64_t page_sz = (vm_page_size > 0) ? (uint64_t)vm_page_size : 16384ULL;
     uint64_t spoof_pages = pt_get_active_device_profile()->ram_bytes / page_sz;
-    uint64_t total_pages = (uint64_t)f + (uint64_t)a + (uint64_t)i + (uint64_t)w;
+    uint64_t total_pages = (uint64_t)f + (uint64_t)a + (uint64_t)i + (uint64_t)w + extra_pages;
     if (out_spoof != NULL) *out_spoof = spoof_pages;
     if (out_total != NULL) *out_total = total_pages;
     return (spoof_pages > 0 && total_pages > 0 && total_pages != spoof_pages);
@@ -169,7 +236,7 @@ __attribute__((visibility("hidden"))) void pt_sanitize_host_basic_info_buf(host_
     PT_SET_IF_FITS(info, host_basic_info_data_t, max_cpus, out_bytes, spoof_cores);
     PT_SET_IF_FITS(info, host_basic_info_data_t, avail_cpus, out_bytes, spoof_cores);
     PT_SET_IF_FITS(info, host_basic_info_data_t, memory_size, out_bytes, mem32);
-    PT_SET_IF_FITS(info, host_basic_info_data_t, cpu_subtype, out_bytes, CPU_SUBTYPE_ARM64_ALL);
+    PT_SET_IF_FITS(info, host_basic_info_data_t, cpu_subtype, out_bytes, pt_get_spoofed_cpu_subtype(profile));
     PT_SET_IF_FITS(info, host_basic_info_data_t, physical_cpu, out_bytes, spoof_cores);
     PT_SET_IF_FITS(info, host_basic_info_data_t, physical_cpu_max, out_bytes, spoof_cores);
     PT_SET_IF_FITS(info, host_basic_info_data_t, logical_cpu, out_bytes, spoof_cores);
@@ -182,7 +249,8 @@ __attribute__((visibility("hidden"))) void pt_sanitize_host_preferred_user_arch_
         return;
     }
     PT_SET_IF_FITS(info, host_preferred_user_arch_data_t, cpu_type, out_bytes, CPU_TYPE_ARM64);
-    PT_SET_IF_FITS(info, host_preferred_user_arch_data_t, cpu_subtype, out_bytes, CPU_SUBTYPE_ARM64_ALL);
+    PT_SET_IF_FITS(info, host_preferred_user_arch_data_t, cpu_subtype, out_bytes,
+                   pt_get_spoofed_cpu_subtype(pt_get_active_device_profile()));
 }
 
 static kern_return_t pt_host_info(host_t host,
@@ -297,9 +365,12 @@ __attribute__((visibility("hidden"))) void pt_sanitize_host_vm_info_buf(vm_stati
     if (v == NULL || !PT_FIELD_FITS(vm_statistics_data_t, wire_count, out_bytes)) {
         return;
     }
+    uint64_t extra = PT_FIELD_FITS(vm_statistics_data_t, speculative_count, out_bytes)
+        ? (uint64_t)v->speculative_count
+        : 0ULL;
     uint64_t spoof_pages = 0, total_pages = 0;
     if (pt_vm_stats_calc_pages(v->free_count, v->active_count, v->inactive_count, v->wire_count,
-                               &spoof_pages, &total_pages)) {
+                               extra, &spoof_pages, &total_pages)) {
         PT_SCALE_COMMON_VM_STATS(vm_statistics_data_t, v, out_bytes, spoof_pages, total_pages);
     }
 }
@@ -308,9 +379,19 @@ __attribute__((visibility("hidden"))) void pt_sanitize_host_vm_info64_buf(vm_sta
     if (v == NULL || !PT_FIELD_FITS(vm_statistics64_data_t, wire_count, out_bytes)) {
         return;
     }
+    uint64_t extra = 0ULL;
+    if (PT_FIELD_FITS(vm_statistics64_data_t, speculative_count, out_bytes)) {
+        extra += (uint64_t)v->speculative_count;
+    }
+    if (PT_FIELD_FITS(vm_statistics64_data_t, compressor_page_count, out_bytes)) {
+        extra += (uint64_t)v->compressor_page_count;
+    }
+    if (PT_FIELD_FITS(vm_statistics64_data_t, throttled_count, out_bytes)) {
+        extra += (uint64_t)v->throttled_count;
+    }
     uint64_t spoof_pages = 0, total_pages = 0;
     if (pt_vm_stats_calc_pages(v->free_count, v->active_count, v->inactive_count, v->wire_count,
-                               &spoof_pages, &total_pages)) {
+                               extra, &spoof_pages, &total_pages)) {
         PT_SCALE_COMMON_VM_STATS(vm_statistics64_data_t, v, out_bytes, spoof_pages, total_pages);
         if (PT_FIELD_FITS(vm_statistics64_data_t, total_uncompressed_pages_in_compressor, out_bytes)) {
             v->total_uncompressed_pages_in_compressor = pt_scale_vm_page_count64(
@@ -355,13 +436,16 @@ static kern_return_t pt_host_statistics64(host_t host,
                                           mach_msg_type_number_t *host_info64_outCnt) {
     kern_return_t kr = host_statistics64(host, flavor, host_info64_out, host_info64_outCnt);
     if (kr == KERN_SUCCESS &&
-        (flavor == HOST_VM_INFO64 || flavor == HOST_VM_INFO) &&
         host_info64_out != NULL &&
         host_info64_outCnt != NULL &&
         pt_is_bypass_enabled() &&
         !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
         size_t out_bytes = (size_t)(*host_info64_outCnt) * sizeof(integer_t);
-        pt_sanitize_host_vm_info64_buf((vm_statistics64_data_t *)host_info64_out, out_bytes, flavor == HOST_VM_INFO64);
+        if (flavor == HOST_VM_INFO64) {
+            pt_sanitize_host_vm_info64_buf((vm_statistics64_data_t *)host_info64_out, out_bytes, YES);
+        } else if (flavor == HOST_VM_INFO) {
+            pt_sanitize_host_vm_info_buf((vm_statistics_data_t *)host_info64_out, out_bytes);
+        }
     }
     return kr;
 }
@@ -377,6 +461,9 @@ __attribute__((visibility("hidden"))) void pt_sanitize_task_vm_info_buf(task_vm_
 
 __attribute__((visibility("hidden"))) void pt_sanitize_task_audit_token_buf(audit_token_t *tok, size_t out_bytes) {
     if (tok != NULL && out_bytes >= sizeof(audit_token_t)) {
+        tok->val[0] = (uint32_t)pt_map_spoofed_uid((uid_t)tok->val[0]);
+        tok->val[1] = (uint32_t)pt_map_spoofed_uid((uid_t)tok->val[1]);
+        tok->val[3] = (uint32_t)pt_map_spoofed_uid((uid_t)tok->val[3]);
         if (tok->val[2] == 20U) {
             tok->val[2] = 501U;
         }
@@ -388,6 +475,7 @@ __attribute__((visibility("hidden"))) void pt_sanitize_task_audit_token_buf(audi
 
 __attribute__((visibility("hidden"))) void pt_sanitize_task_security_token_buf(security_token_t *tok, size_t out_bytes) {
     if (tok != NULL && out_bytes >= sizeof(security_token_t)) {
+        tok->val[0] = (uint32_t)pt_map_spoofed_uid((uid_t)tok->val[0]);
         if (tok->val[1] == 20U) {
             tok->val[1] = 501U;
         }
@@ -795,6 +883,106 @@ static void pt_vm_free_scratch(uint8_t *buf, size_t len, BOOL mapped) {
     }
 }
 
+__attribute__((noinline))
+static void pt_sanitize_main_mh_backup_overlap(uint8_t *dst,
+                                               size_t dst_off,
+                                               size_t rel_off,
+                                               size_t ov_len,
+                                               const uint8_t *backup_hdr,
+                                               size_t backup_len) {
+    const uint8_t *copy_src = backup_hdr;
+    uint8_t stack_bkp[4096];
+    BOOL bkp_mapped = NO;
+    uint8_t *work_bkp = NULL;
+    if (pt_get_compat_version_clamp() != 0) {
+        work_bkp = pt_vm_alloc_scratch(backup_len, stack_bkp, sizeof(stack_bkp), &bkp_mapped);
+        if (work_bkp != NULL &&
+            pt_build_sanitized_mach_header_copy((const struct mach_header_64 *)backup_hdr,
+                                                work_bkp, backup_len, NULL)) {
+            copy_src = work_bkp;
+        }
+    }
+    if (rel_off < backup_len) {
+        size_t copy_len = ov_len;
+        if (copy_len > backup_len - rel_off) {
+            copy_len = backup_len - rel_off;
+        }
+        memcpy(dst + dst_off, copy_src + rel_off, copy_len);
+        if (copy_len < ov_len) {
+            memset(dst + dst_off + copy_len, 0, ov_len - copy_len);
+        }
+    } else {
+        memset(dst + dst_off, 0, ov_len);
+    }
+    pt_vm_free_scratch(work_bkp, backup_len, bkp_mapped);
+}
+
+__attribute__((noinline))
+static void pt_sanitize_main_mh_direct_overlap(uint8_t *dst,
+                                               size_t dst_off,
+                                               size_t rel_off,
+                                               size_t ov_len,
+                                               const struct mach_header_64 *main_mh64,
+                                               size_t real_hdr_total) {
+    uint8_t stack_buf[4096];
+    BOOL buf_mapped = NO;
+    uint8_t *work_buf = pt_vm_alloc_scratch(real_hdr_total, stack_buf, sizeof(stack_buf), &buf_mapped);
+    if (work_buf != NULL &&
+        pt_build_sanitized_mach_header_copy(main_mh64, work_buf, real_hdr_total, NULL)) {
+        memcpy(dst + dst_off, work_buf + rel_off, ov_len);
+    }
+    pt_vm_free_scratch(work_buf, real_hdr_total, buf_mapped);
+}
+
+__attribute__((noinline))
+static void pt_sanitize_nonmain_mh_overlap(uintptr_t read_start,
+                                           uintptr_t read_end,
+                                           uint8_t *dst,
+                                           uintptr_t cand_base,
+                                           size_t real_hdr_total,
+                                           uintptr_t ov_start,
+                                           uintptr_t ov_end) {
+    uintptr_t cand_end = cand_base + real_hdr_total;
+    uint8_t stack_raw[4096];
+    uint8_t stack_san[4096];
+    BOOL raw_mapped = NO;
+    BOOL san_mapped = NO;
+    const uint8_t *src_ptr = NULL;
+    uint8_t *raw_hdr = NULL;
+    if (cand_base >= read_start && cand_end <= read_end) {
+        src_ptr = dst + (cand_base - read_start);
+    } else {
+        raw_hdr = pt_vm_alloc_scratch(real_hdr_total, stack_raw, sizeof(stack_raw), &raw_mapped);
+        if (raw_hdr != NULL) {
+            mach_vm_size_t full_out = 0;
+            kern_return_t fkr = pt_orig_mach_vm_read_overwrite(
+                mach_task_self(),
+                (mach_vm_address_t)cand_base,
+                (mach_vm_size_t)real_hdr_total,
+                (mach_vm_address_t)(uintptr_t)raw_hdr,
+                &full_out);
+            if (fkr == KERN_SUCCESS && full_out == real_hdr_total) {
+                src_ptr = raw_hdr;
+            }
+        }
+    }
+    uint8_t *san_hdr = (src_ptr != NULL)
+        ? pt_vm_alloc_scratch(real_hdr_total, stack_san, sizeof(stack_san), &san_mapped)
+        : NULL;
+    if (src_ptr != NULL && san_hdr != NULL &&
+        pt_build_sanitized_mach_header_copy((const struct mach_header_64 *)src_ptr,
+                                            san_hdr,
+                                            real_hdr_total,
+                                            NULL)) {
+        size_t dst_off = (size_t)(ov_start - read_start);
+        size_t rel_off = (size_t)(ov_start - cand_base);
+        size_t ov_len = (size_t)(ov_end - ov_start);
+        memcpy(dst + dst_off, san_hdr + rel_off, ov_len);
+    }
+    pt_vm_free_scratch(raw_hdr, real_hdr_total, raw_mapped);
+    pt_vm_free_scratch(san_hdr, real_hdr_total, san_mapped);
+}
+
 __attribute__((visibility("hidden"))) void pt_sanitize_vm_read_buffer(uintptr_t read_start, uint8_t *dst, size_t copied) {
     if (dst == NULL || copied == 0 || read_start > UINTPTR_MAX - copied) {
         return;
@@ -827,44 +1015,12 @@ __attribute__((visibility("hidden"))) void pt_sanitize_vm_read_buffer(uintptr_t 
                     BOOL handled_hdr = NO;
 
                     if (backup_hdr != NULL && backup_len >= sizeof(struct mach_header_64)) {
-                        const uint8_t *copy_src = backup_hdr;
-                        size_t copy_total = backup_len;
-                        uint8_t stack_bkp[32768];
-                        BOOL bkp_mapped = NO;
-                        uint8_t *work_bkp = NULL;
-                        if (pt_get_compat_version_clamp() != 0) {
-                            work_bkp = pt_vm_alloc_scratch(backup_len, stack_bkp, sizeof(stack_bkp), &bkp_mapped);
-                            if (work_bkp != NULL &&
-                                pt_build_sanitized_mach_header_copy((const struct mach_header_64 *)backup_hdr,
-                                                                    work_bkp, backup_len, NULL)) {
-                                copy_src = work_bkp;
-                            }
-                        }
-                        if (rel_off < copy_total) {
-                            size_t copy_len = ov_len;
-                            if (copy_len > copy_total - rel_off) {
-                                copy_len = copy_total - rel_off;
-                            }
-                            memcpy(dst + dst_off, copy_src + rel_off, copy_len);
-                            if (copy_len < ov_len) {
-                                memset(dst + dst_off + copy_len, 0, ov_len - copy_len);
-                            }
-                        } else {
-                            memset(dst + dst_off, 0, ov_len);
-                        }
-                        pt_vm_free_scratch(work_bkp, backup_len, bkp_mapped);
+                        pt_sanitize_main_mh_backup_overlap(dst, dst_off, rel_off, ov_len, backup_hdr, backup_len);
                         handled_hdr = YES;
                     }
 
                     if (!handled_hdr) {
-                        uint8_t stack_buf[32768];
-                        BOOL buf_mapped = NO;
-                        uint8_t *work_buf = pt_vm_alloc_scratch(real_hdr_total, stack_buf, sizeof(stack_buf), &buf_mapped);
-                        if (work_buf != NULL &&
-                            pt_build_sanitized_mach_header_copy(main_mh64, work_buf, real_hdr_total, NULL)) {
-                            memcpy(dst + dst_off, work_buf + rel_off, ov_len);
-                        }
-                        pt_vm_free_scratch(work_buf, real_hdr_total, buf_mapped);
+                        pt_sanitize_main_mh_direct_overlap(dst, dst_off, rel_off, ov_len, main_mh64, real_hdr_total);
                     }
                     return;
                 }
@@ -930,51 +1086,14 @@ __attribute__((visibility("hidden"))) void pt_sanitize_vm_read_buffer(uintptr_t 
     if (cand_base > UINTPTR_MAX - real_hdr_total) {
         return;
     }
+
     uintptr_t cand_end = cand_base + real_hdr_total;
     uintptr_t ov_start = (read_start > cand_base) ? read_start : cand_base;
     uintptr_t ov_end = (read_end < cand_end) ? read_end : cand_end;
     if (ov_start >= ov_end) {
         return;
     }
-
-    uint8_t stack_raw[32768];
-    uint8_t stack_san[32768];
-    BOOL raw_mapped = NO;
-    BOOL san_mapped = NO;
-    const uint8_t *src_ptr = NULL;
-    uint8_t *raw_hdr = NULL;
-    if (cand_base >= read_start && cand_end <= read_end) {
-        src_ptr = dst + (cand_base - read_start);
-    } else {
-        raw_hdr = pt_vm_alloc_scratch(real_hdr_total, stack_raw, sizeof(stack_raw), &raw_mapped);
-        if (raw_hdr != NULL) {
-            mach_vm_size_t full_out = 0;
-            kern_return_t fkr = pt_orig_mach_vm_read_overwrite(
-                mach_task_self(),
-                (mach_vm_address_t)cand_base,
-                (mach_vm_size_t)real_hdr_total,
-                (mach_vm_address_t)(uintptr_t)raw_hdr,
-                &full_out);
-            if (fkr == KERN_SUCCESS && full_out == real_hdr_total) {
-                src_ptr = raw_hdr;
-            }
-        }
-    }
-    uint8_t *san_hdr = (src_ptr != NULL)
-        ? pt_vm_alloc_scratch(real_hdr_total, stack_san, sizeof(stack_san), &san_mapped)
-        : NULL;
-    if (src_ptr != NULL && san_hdr != NULL &&
-        pt_build_sanitized_mach_header_copy((const struct mach_header_64 *)src_ptr,
-                                            san_hdr,
-                                            real_hdr_total,
-                                            NULL)) {
-        size_t dst_off = (size_t)(ov_start - read_start);
-        size_t rel_off = (size_t)(ov_start - cand_base);
-        size_t ov_len = (size_t)(ov_end - ov_start);
-        memcpy(dst + dst_off, san_hdr + rel_off, ov_len);
-    }
-    pt_vm_free_scratch(raw_hdr, real_hdr_total, raw_mapped);
-    pt_vm_free_scratch(san_hdr, real_hdr_total, san_mapped);
+    pt_sanitize_nonmain_mh_overlap(read_start, read_end, dst, cand_base, real_hdr_total, ov_start, ov_end);
 }
 
 #define PT_VM_SHOULD_SANITIZE_SELF(target_task) \
@@ -1371,3 +1490,4 @@ PT_INTERPOSE(pt_task_info, task_info)
 PT_INTERPOSE(pt_host_kernel_version, host_kernel_version)
 PT_INTERPOSE(pt_thread_suspend, thread_suspend)
 PT_INTERPOSE(pt_thread_resume, thread_resume)
+PT_INTERPOSE(pt_thread_terminate, thread_terminate)

@@ -11,11 +11,14 @@
 
 #import "PTCommon.h"
 #import "PTNetRuleCore.h"
+#include <net/if.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
 @import CFNetwork;
 @import Network;
 @import SystemConfiguration;
+
+struct sockaddr_dl;
 
 __attribute__((visibility("hidden")))
 @interface PSNetworkRuleSnapshot : NSObject
@@ -70,7 +73,13 @@ __attribute__((visibility("hidden"))) BOOL pt_network_lookup_mitm_peer(int fd, s
 __attribute__((visibility("hidden"))) BOOL pt_network_get_or_synth_mitm_peer(int fd, int family, BOOL record_in_table, struct sockaddr_storage *out_addr, socklen_t *out_len);
 __attribute__((visibility("hidden"))) BOOL pt_network_get_spoofed_local_ip_for_proxied_socket(int family, struct sockaddr_storage *out_addr, socklen_t *out_len);
 __attribute__((visibility("hidden"))) void ps_notify_dynamic_image_loaded(void);
+__attribute__((visibility("hidden"))) void pt_mask_sockaddr_dl_mac(struct sockaddr_dl *sdl, size_t max_len);
+__attribute__((visibility("hidden"))) void pt_alias_sockaddr_dl_ifname(struct sockaddr_dl *sdl, size_t max_len, const char *primary);
+__attribute__((visibility("hidden"))) void pt_get_primary_en_ifname(char out_buf[IFNAMSIZ]);
+__attribute__((visibility("hidden"))) BOOL pt_is_primary_en_ifname(const char *name);
+__attribute__((visibility("hidden"))) BOOL pt_host_active_route_is_wired_only(void);
 __attribute__((visibility("hidden"))) BOOL pt_is_hidden_network_ifname(const char *name);
+__attribute__((visibility("hidden"))) BOOL pt_is_hidden_network_ifname_with_primary(const char *name, const char *primary);
 __attribute__((visibility("hidden"))) void pt_network_notify_fd_dup(int oldfd, int newfd);
 __attribute__((visibility("hidden"))) void pt_network_notify_fd_close(int fd);
 __attribute__((visibility("hidden"))) int pt_network_ioctl_with_caller(int fd, unsigned long request, uintptr_t arg, const void *caller);

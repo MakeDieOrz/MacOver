@@ -7,6 +7,7 @@
 
 #include "PTDetectionRules.h"
 #include "PTSFSymbols13Allowlist.h"
+#include "PTSFSymbolsPost18_3Denylist.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -114,24 +115,18 @@ __attribute__((visibility("hidden"))) bool pt_path_has_component(const char *pat
     return false;
 }
 
-static bool pt_sorted_cstr_contains_slice(const char *const *table, size_t n, const char *seg, size_t seg_len) {
-    size_t lo = 0;
-    size_t hi = n;
-    while (lo < hi) {
-        size_t mid = lo + (hi - lo) / 2U;
-        const char *entry = table[mid];
-        int cmp = strncmp(entry, seg, seg_len);
-        if (cmp == 0) {
-            if (entry[seg_len] == '\0') {
-                return true;
-            }
-            // entry is longer than seg, so entry > seg
-            cmp = 1;
+static bool pt_table_contains_ci_slice(const char *const *table, size_t n, const char *seg, size_t seg_len) {
+    if (seg == NULL || seg_len == 0U) {
+        return false;
+    }
+    unsigned char c0 = (unsigned char)tolower((unsigned char)seg[0]);
+    for (size_t i = 0; i < n; i++) {
+        const char *entry = table[i];
+        if ((unsigned char)tolower((unsigned char)entry[0]) != c0) {
+            continue;
         }
-        if (cmp < 0) {
-            lo = mid + 1U;
-        } else {
-            hi = mid;
+        if (strncasecmp(entry, seg, seg_len) == 0 && entry[seg_len] == '\0') {
+            return true;
         }
     }
     return false;
@@ -172,9 +167,9 @@ static bool pt_path_has_sorted_bundle_component(const char *path, const char *co
             end++;
         }
         size_t len = (size_t)(end - p);
-        if ((len > 10U && memcmp(end - 10U, ".framework", 10U) == 0) ||
-            (len > 6U && memcmp(end - 6U, ".dylib", 6U) == 0)) {
-            if (pt_sorted_cstr_contains_slice(sorted_table, n, p, len)) {
+        if ((len > 10U && strncasecmp(end - 10U, ".framework", 10U) == 0) ||
+            (len > 6U && strncasecmp(end - 6U, ".dylib", 6U) == 0)) {
+            if (pt_table_contains_ci_slice(sorted_table, n, p, len)) {
                 return true;
             }
         }
@@ -328,7 +323,8 @@ __attribute__((visibility("hidden"))) bool pt_is_hidden_macos_only_dlsym_symbol_
         if (symbol[1] == 'e') {
             return PT_HAS_PREFIX_LIT(symbol, "SecCode") || PT_HAS_PREFIX_LIT(symbol, "SecStaticCode") ||
                    PT_HAS_PREFIX_LIT(symbol, "SecRequirementCreate") || PT_HAS_PREFIX_LIT(symbol, "SecKeychain") ||
-                   PT_HAS_PREFIX_LIT(symbol, "SecACL") || PT_HAS_PREFIX_LIT(symbol, "SecAccess") ||
+                   PT_HAS_PREFIX_LIT(symbol, "SecACL") ||
+                   (PT_HAS_PREFIX_LIT(symbol, "SecAccess") && !PT_HAS_PREFIX_LIT(symbol, "SecAccessControl")) ||
                    PT_HAS_PREFIX_LIT(symbol, "SecTrustedApplication");
         }
         if (symbol[1] == 'C') {
@@ -346,7 +342,8 @@ __attribute__((visibility("hidden"))) bool pt_is_hidden_macos_only_dlsym_symbol_
                strcmp(symbol, "AudioDeviceSetProperty") == 0 || strcmp(symbol, "AECreateDesc") == 0 ||
                strcmp(symbol, "AESendMessage") == 0;
     case 'M':
-        return PT_HAS_PREFIX_LIT(symbol, "MTLCopyAllDevices") || PT_HAS_PREFIX_LIT(symbol, "MDQuery");
+        return strcmp(symbol, "MTLCopyAllDevicesWithObserver") == 0 || strcmp(symbol, "MTLRemoveDeviceObserver") == 0 ||
+               PT_HAS_PREFIX_LIT(symbol, "MDQuery");
     case 'C':
         if (symbol[1] == 'G') {
             return strcmp(symbol, "CGMainDisplayID") == 0 || strcmp(symbol, "CGGetActiveDisplayList") == 0 ||
@@ -436,10 +433,12 @@ __attribute__((visibility("hidden"))) bool pt_is_hidden_thread_name_cstr(const c
         return false;
     }
     if (strcmp(name, "com.apple.NSEventThread") == 0 || strncmp(name, "NIO-", 4) == 0 ||
-        strcasestr(name, "NSEventThread") != NULL || strcasestr(name, "PlayTools") != NULL ||
-        strcasestr(name, "PlayCover") != NULL || strcasestr(name, "MacOver") != NULL ||
-        strcasestr(name, "PlayChain") != NULL || strcasestr(name, "PlaySettings") != NULL ||
-        strcasestr(name, "PlayShadow") != NULL || strcasestr(name, "PTMediaVolume") != NULL) {
+        strcmp(name, "com.apple.uikit.axbridge") == 0 || strcasestr(name, "NSEventThread") != NULL ||
+        strcasestr(name, "PlayTools") != NULL || strcasestr(name, "PlayCover") != NULL ||
+        strcasestr(name, "MacOver") != NULL || strcasestr(name, "PlayChain") != NULL ||
+        strcasestr(name, "PlaySettings") != NULL || strcasestr(name, "PlayShadow") != NULL ||
+        strcasestr(name, "PTMediaVolume") != NULL || strcasestr(name, "CoverUse") != NULL ||
+        strcasestr(name, "Lumine") != NULL) {
         return true;
     }
     return false;
@@ -451,7 +450,8 @@ __attribute__((visibility("hidden"))) bool pt_is_hidden_env_key_cstr(const char 
     }
     if (strncmp(name, "XPC_", 4) == 0 || strncmp(name, "DYLD_", 5) == 0 || strncmp(name, "__XPC_DYLD_", 11) == 0 ||
         strncmp(name, "SIMULATOR_", 10) == 0 || strncmp(name, "METAL_", 6) == 0 || strncmp(name, "MTL_", 4) == 0 ||
-        strncmp(name, "HOMEBREW_", 9) == 0 || strcasestr(name, "playcover") != NULL ||
+        strncmp(name, "HOMEBREW_", 9) == 0 || strncmp(name, "PLAYSHADOW_", 11) == 0 ||
+        strncmp(name, "LUMINE_", 7) == 0 || strncmp(name, "VPHONE_", 7) == 0 || strcasestr(name, "playcover") != NULL ||
         strcasestr(name, "macover") != NULL || strcasestr(name, "playtools") != NULL) {
         return true;
     }
@@ -459,6 +459,7 @@ __attribute__((visibility("hidden"))) bool pt_is_hidden_env_key_cstr(const char 
     static const char *const kHiddenKeys[] = {
         "APP_SANDBOX_CONTAINER_ID",
         "Apple_PubSub_Socket_Render",
+        "CFNETWORK_DIAGNOSTICS",
         "CLASSIC",
         "COMMAND_MODE",
         "DARWIN_USER_CACHE_DIR",
@@ -469,11 +470,18 @@ __attribute__((visibility("hidden"))) bool pt_is_hidden_env_key_cstr(const char 
         "LOGNAME",
         "LaunchInstanceID",
         "MTLCaptureEnabled",
+        "MallocErrorAbort",
+        "MallocGuardEdges",
+        "MallocLogFile",
         "MallocNanoZone",
+        "MallocScribble",
         "MallocStackLogging",
         "MallocStackLoggingNoCompact",
+        "NSUnbufferedIO",
         "NSZombieEnabled",
         "OBJC_DISABLE_INITIALIZE_FORK_SAFETY",
+        "OBJC_HELP",
+        "OBJC_PRINT_IMAGES",
         "OLDPWD",
         "OSSignpostLogging",
         "OS_ACTIVITY_DT_MODE",
@@ -481,6 +489,7 @@ __attribute__((visibility("hidden"))) bool pt_is_hidden_env_key_cstr(const char 
         "SECURITYSESSIONID",
         "SHELL",
         "SHLVL",
+        "SQLITE_ENABLE_THREAD_ASSERTIONS",
         "SQLITE_EXEMPT_PATH_FROM_VNODE_GUARDS",
         "SSH_AUTH_SOCK",
         "TERM",
@@ -489,6 +498,7 @@ __attribute__((visibility("hidden"))) bool pt_is_hidden_env_key_cstr(const char 
         "TERM_SESSION_ID",
         "USER",
         "USE_EXTRA_ANTIJB",
+        "VPHONE_API_TOKEN",
         "_",
         "__CFBundleIdentifier",
         "__CF_USER_TEXT_ENCODING",
@@ -669,6 +679,13 @@ __attribute__((visibility("hidden"))) bool pt_is_hidden_macos_pref_key_cstr(cons
         "NSFullScreenMenuItemEverywhere",
         "NSPreferredWebServices",
         "WebKitDeveloperExtras",
+        "NSUserKeyEquivalents",
+        "NSTreatUnknownArgumentsAsOpen",
+        "AppleLanguagesDidMigrate",
+        "NSNavLastRootDirectory",
+        "NSWindowTabbingMode",
+        "NSInterfaceStyle",
+        "WebAutomaticSpellingCorrectionEnabled",
     };
     for (size_t i = 0; i < sizeof(kHiddenPrefKeys) / sizeof(kHiddenPrefKeys[0]); i++) {
         if (strcmp(key, kHiddenPrefKeys[i]) == 0) {
@@ -859,7 +876,7 @@ __attribute__((visibility("hidden"))) bool pt_is_hidden_desktop_font_name_cstr(c
         PT_FONT_LIT("newpeninimmt"),
         /* 50..51: 'o' */
         PT_FONT_LIT("osaka"),
-        /* 51..62: 'p' */
+        /* 51..61: 'p' */
         PT_FONT_LIT("pcmyungjo"),
         PT_FONT_LIT("pilgi"),
         PT_FONT_LIT("plantagenet cherokee"),
@@ -883,12 +900,12 @@ __attribute__((visibility("hidden"))) bool pt_is_hidden_desktop_font_name_cstr(c
         PT_FONT_LIT("toppan bunkyu"),
         PT_FONT_LIT("trattatello"),
         PT_FONT_LIT("tsukushi"),
-        /* 71..76: 'w' */
+        /* 71..75: 'w' */
         PT_FONT_LIT("wawati"),
         PT_FONT_LIT("webdings"),
         PT_FONT_LIT("weibei"),
         PT_FONT_LIT("wingdings"),
-        /* 75..80: 'x', 'y' */
+        /* 75..76: 'x', 76..80: 'y' */
         PT_FONT_LIT("xingkai"),
         PT_FONT_LIT("yuanti"),
         PT_FONT_LIT("yugothic"),
@@ -920,11 +937,166 @@ __attribute__((visibility("hidden"))) bool pt_is_hidden_desktop_font_name_cstr(c
         [23] = {75U, 76U}, // 'x'
         [24] = {76U, 80U}, // 'y'
     };
+    if (c0 == 'c' && (strcasecmp(name, "chalkboard") == 0 || strncasecmp(name, "chalkboard-", 11) == 0)) {
+        return true;
+    }
     uint8_t s = kFontBuckets[c0 - 'a'].start;
     uint8_t e = kFontBuckets[c0 - 'a'].end;
     for (uint8_t i = s; i < e; i++) {
         if (strncasecmp(name, kHiddenFontPrefixes[i].prefix, kHiddenFontPrefixes[i].len) == 0) {
             return true;
+        }
+    }
+    return false;
+}
+
+static const char *pt_font_basename(const char *filename) {
+    if (filename == NULL || filename[0] == '\0') {
+        return NULL;
+    }
+    const char *slash = strrchr(filename, '/');
+    const char *base = (slash != NULL) ? (slash + 1) : filename;
+    return (base[0] != '\0') ? base : NULL;
+}
+
+static bool pt_cstr_in_sorted_case_list(const char *needle, const char *const *items, size_t count) {
+    size_t lo = 0U;
+    size_t hi = count;
+    while (lo < hi) {
+        size_t mid = lo + ((hi - lo) >> 1U);
+        int cmp = strcasecmp(needle, items[mid]);
+        if (cmp == 0) {
+            return true;
+        }
+        if (cmp < 0) {
+            hi = mid;
+        } else {
+            lo = mid + 1U;
+        }
+    }
+    return false;
+}
+
+__attribute__((visibility("hidden"))) bool pt_is_ios_present_supplemental_font_filename_cstr(const char *filename) {
+    const char *base = pt_font_basename(filename);
+    if (base == NULL) {
+        return false;
+    }
+    // Lexicographically sorted ASCII case-insensitive list of iOS-present /System/Library/Fonts/Supplemental/ files.
+    static const char *const kAllowed[] = {
+        "Academy Engraved LET Fonts.ttf",
+        "Al Nile.ttc",
+        "AmericanTypewriter.ttc",
+        "Arial Bold Italic.ttf",
+        "Arial Bold.ttf",
+        "Arial Italic.ttf",
+        "Arial Rounded Bold.ttf",
+        "Arial.ttf",
+        "Baskerville.ttc",
+        "Bodoni 72 OS.ttc",
+        "Bodoni 72 Smallcaps Book.ttf",
+        "Bodoni 72.ttc",
+        "Bodoni Ornaments.ttf",
+        "Bradley Hand Bold.ttf",
+        "ChalkboardSE.ttc",
+        "Chalkduster.ttf",
+        "Charter.ttc",
+        "Cochin.ttc",
+        "Copperplate.ttc",
+        "Courier New Bold Italic.ttf",
+        "Courier New Bold.ttf",
+        "Courier New Italic.ttf",
+        "Courier New.ttf",
+        "Damascus.ttc",
+        "Devanagari Sangam MN.ttc",
+        "Didot.ttc",
+        "DIN Alternate Bold.ttf",
+        "DIN Condensed Bold.ttf",
+        "EuphemiaCAS.ttc",
+        "Farah.ttc",
+        "Futura.ttc",
+        "Galvji.ttc",
+        "Georgia Bold Italic.ttf",
+        "Georgia Bold.ttf",
+        "Georgia Italic.ttf",
+        "Georgia.ttf",
+        "GillSans.ttc",
+        "Gujarati Sangam MN.ttc",
+        "Gurmukhi.ttf",
+        "Hoefler Text.ttc",
+        "Iowan Old Style.ttc",
+        "Kailasa.ttc",
+        "Kannada Sangam MN.ttc",
+        "KefaIII.ttf",
+        "Khmer Sangam MN.ttc",
+        "Lao Sangam MN.ttc",
+        "Malayalam Sangam MN.ttc",
+        "Mishafi.ttf",
+        "Myanmar Sangam MN.ttc",
+        "Oriya Sangam MN.ttc",
+        "Papyrus.ttc",
+        "PartyLET-plain.ttf",
+        "Rockwell.ttc",
+        "Savoye LET.ttc",
+        "Sinhala Sangam MN.ttc",
+        "SnellRoundhand.ttc",
+        "Tamil Sangam MN.ttc",
+        "Telugu Sangam MN.ttc",
+        "Thonburi.ttc",
+        "Times New Roman Bold Italic.ttf",
+        "Times New Roman Bold.ttf",
+        "Times New Roman Italic.ttf",
+        "Times New Roman.ttf",
+        "Trebuchet MS Bold Italic.ttf",
+        "Trebuchet MS Bold.ttf",
+        "Trebuchet MS Italic.ttf",
+        "Trebuchet MS.ttf",
+        "Verdana Bold Italic.ttf",
+        "Verdana Bold.ttf",
+        "Verdana Italic.ttf",
+        "Verdana.ttf",
+        "Zapfino.ttf",
+    };
+    return pt_cstr_in_sorted_case_list(base, kAllowed, sizeof(kAllowed) / sizeof(kAllowed[0]));
+}
+
+__attribute__((visibility("hidden"))) bool pt_is_hidden_macos_system_font_filename_cstr(const char *filename) {
+    const char *base = pt_font_basename(filename);
+    if (base == NULL) {
+        return false;
+    }
+    if (strncasecmp(base, "Apple Braille", 13) == 0) {
+        size_t len = strlen(base);
+        return (len >= 4U && strcasecmp(base + len - 4U, ".ttf") == 0);
+    }
+    static const char *const kHiddenSystem[] = {
+        "AquaKana.ttc",      "Geneva.ttf",         "HelveLTMM", "LucidaGrande.ttc", "Monaco.ttf",
+        "STHeiti Light.ttc", "STHeiti Medium.ttc", "Times.ttc", "TimesLTMM",
+    };
+    return pt_cstr_in_sorted_case_list(base, kHiddenSystem, sizeof(kHiddenSystem) / sizeof(kHiddenSystem[0]));
+}
+
+static bool pt_fnv1a_hash_set_contains(const char *s, const uint64_t *hashes, size_t count) {
+    if (s == NULL || s[0] == '\0' || hashes == NULL || count == 0U) {
+        return false;
+    }
+    uint64_t h = UINT64_C(0xcbf29ce484222325);
+    for (const unsigned char *p = (const unsigned char *)s; *p != 0U; p++) {
+        h ^= (uint64_t)*p;
+        h *= UINT64_C(0x100000001b3);
+    }
+    size_t lo = 0U;
+    size_t hi = count;
+    while (lo < hi) {
+        size_t mid = lo + ((hi - lo) >> 1U);
+        uint64_t v = hashes[mid];
+        if (v == h) {
+            return true;
+        }
+        if (v < h) {
+            lo = mid + 1U;
+        } else {
+            hi = mid;
         }
     }
     return false;
@@ -937,7 +1109,7 @@ __attribute__((visibility("hidden"))) bool pt_is_post13_7_sf_symbol_name_cstr(co
     if (pt_sf13_allowlist_contains(s)) {
         return false;
     }
-    static const char *const kLocaleSuffixes[] = {".rtl", ".ar", ".he", ".hi", ".ja", ".ko", ".th", ".zh"};
+    static const char *const kLocaleSuffixes[] = {".rtl", ".ar"};
     size_t len = strlen(s);
     if (len < 128U) {
         char base[128];
@@ -954,6 +1126,33 @@ __attribute__((visibility("hidden"))) bool pt_is_post13_7_sf_symbol_name_cstr(co
         }
     }
     return true;
+}
+
+__attribute__((visibility("hidden"))) bool pt_is_post18_3_sf_symbol_name_cstr(const char *s) {
+    if (s == NULL || s[0] == '\0') {
+        return false;
+    }
+    const size_t count = sizeof(kPTSFSymbolsPost18_3DenylistHashes) / sizeof(kPTSFSymbolsPost18_3DenylistHashes[0]);
+    if (pt_fnv1a_hash_set_contains(s, kPTSFSymbolsPost18_3DenylistHashes, count)) {
+        return true;
+    }
+    static const char *const kLocaleSuffixes[] = {".rtl", ".ar", ".he", ".hi", ".ja", ".ko", ".th", ".zh"};
+    size_t len = strlen(s);
+    if (len < 128U) {
+        char base[128];
+        memcpy(base, s, len + 1U);
+        for (size_t i = 0; i < sizeof(kLocaleSuffixes) / sizeof(kLocaleSuffixes[0]); i++) {
+            size_t slen = strlen(kLocaleSuffixes[i]);
+            if (len > slen && strcmp(base + len - slen, kLocaleSuffixes[i]) == 0) {
+                base[len - slen] = '\0';
+                if (pt_fnv1a_hash_set_contains(base, kPTSFSymbolsPost18_3DenylistHashes, count)) {
+                    return true;
+                }
+                break;
+            }
+        }
+    }
+    return false;
 }
 
 static bool pt_is_swift_type_delimiter(unsigned char ch) {
@@ -1359,6 +1558,15 @@ __attribute__((visibility("hidden"))) bool pt_is_hidden_sysctl_name_cstr(const c
         }
         return false;
     }
+    case 'm': {
+        if (!PT_HAS_PREFIX_LIT(name, "machdep.cpu.")) {
+            return false;
+        }
+        const char *sub = name + 12;
+        return !(strcmp(sub, "brand_string") == 0 || strcmp(sub, "core_count") == 0 ||
+                 strcmp(sub, "cores_per_package") == 0 || strcmp(sub, "thread_count") == 0 ||
+                 strcmp(sub, "logical_per_package") == 0 || strcmp(sub, "vendor") == 0);
+    }
     case 'v': {
         if (!PT_HAS_PREFIX_LIT(name, "vm.")) {
             return false;
@@ -1596,16 +1804,9 @@ __attribute__((visibility("hidden"))) void pt_sanitize_io_hardware_name_cstr(cha
         pt_replace_agx_gen_tokens(buf, cap, "AGXAcceleratorG", "AGXAccelerator", eff_gpu_gen, target_gen, compat13_7);
         pt_replace_agx_gen_tokens(buf, cap, "AGXMetalG", "AGXMetal", eff_gpu_gen, target_gen, compat13_7);
         pt_replace_agx_gen_tokens(buf, cap, "AGXFirmwareKextG", "AGXFirmwareKext", eff_gpu_gen, target_gen, compat13_7);
-        static const char *const kGpuShorts[] = {"G13", "G14", "G15", "G16", "G17", "G18"};
-        if (compat13_7 || strcmp(upper_soc, "T8103") != 0) {
-            if (strstr(buf, "AGX") != NULL && strstr(buf, "AGXAccelerator") == NULL &&
-                strstr(buf, "AGXMetal") == NULL && strstr(buf, "AGXFirmwareKext") == NULL) {
-                for (size_t i = 0; i < sizeof(kGpuShorts) / sizeof(kGpuShorts[0]); i++) {
-                    if (strcmp(kGpuShorts[i], gpu_short) != 0) {
-                        pt_replace_substr_in_buf(buf, cap, kGpuShorts[i], gpu_short);
-                    }
-                }
-            }
+        if (strstr(buf, "AGX") != NULL && strstr(buf, "AGXAccelerator") == NULL && strstr(buf, "AGXMetal") == NULL &&
+            strstr(buf, "AGXFirmwareKext") == NULL) {
+            pt_replace_agx_gen_tokens(buf, cap, "G", "", eff_gpu_gen, target_gen, compat13_7);
         }
     }
 
@@ -1706,9 +1907,9 @@ __attribute__((visibility("hidden"))) bool pt_is_app_embedded_bundle_path_cstr(c
     if (path == NULL || path[0] != '/') {
         return false;
     }
-    return (strstr(path, ".app/Frameworks/") != NULL || strstr(path, ".app/PlugIns/") != NULL ||
-            strstr(path, ".app/Contents/Frameworks/") != NULL || strstr(path, ".app/Contents/PlugIns/") != NULL ||
-            strstr(path, ".appex/Frameworks/") != NULL);
+    return (strcasestr(path, ".app/Frameworks/") != NULL || strcasestr(path, ".app/PlugIns/") != NULL ||
+            strcasestr(path, ".app/Contents/Frameworks/") != NULL ||
+            strcasestr(path, ".app/Contents/PlugIns/") != NULL || strcasestr(path, ".appex/Frameworks/") != NULL);
 }
 
 __attribute__((visibility("hidden"))) bool pt_is_post13_7_framework_path_cstr(const char *path) {
@@ -1819,8 +2020,15 @@ __attribute__((visibility("hidden"))) bool pt_is_hidden_runtime_artifact_name_cs
     if (strcasecmp(name, "toucher.log") == 0 || strcasecmp(name, "pm_keymapping_state.plist") == 0 ||
         strcasecmp(name, "PTCompatUbiquitousKVS.plist") == 0 ||
         strcasecmp(name, ".com.apple.ubiquity.kvs.plist") == 0 || strcasecmp(name, ".pt_metallib_cache") == 0 ||
-        strcasecmp(name, "app.makedie.PlayTools") == 0 || strncasecmp(name, ".pt_metallib_", 13) == 0) {
+        strcasecmp(name, "app.makedie.PlayTools") == 0 || strncasecmp(name, ".pt_metallib_", 13) == 0 ||
+        strncasecmp(name, "CoverUseBridge", 14) == 0) {
         return true;
+    }
+    if (strncasecmp(name, "PlayTools-", 10) == 0) {
+        size_t len = strlen(name);
+        if (len >= 14U && strcasecmp(name + len - 4U, ".log") == 0) {
+            return true;
+        }
     }
     if (strncasecmp(name, "pm_keymapping_state_", 20) == 0) {
         size_t len = strlen(name);

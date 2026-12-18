@@ -7,6 +7,7 @@
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
+#import <PlayTools/PlayTools-Swift.h>
 #import <objc/runtime.h>
 #import <stdatomic.h>
 #import "../PlayLoader.h"
@@ -78,10 +79,13 @@ static void pt_battery_replace_method(Class cls, SEL origSel, IMP hookIMP, IMP *
     if (prev == hookIMP) {
         return;
     }
+    if (outOrigIMP != NULL && *outOrigIMP == NULL) {
+        *outOrigIMP = prev;
+    }
     IMP replaced = class_replaceMethod(cls, origSel, hookIMP, method_getTypeEncoding(origMethod));
     IMP actualOrig = replaced ?: prev;
     pt_register_swizzled_imp((const void *)hookIMP, (const void *)actualOrig);
-    if (outOrigIMP != NULL && *outOrigIMP == NULL) {
+    if (outOrigIMP != NULL) {
         *outOrigIMP = actualOrig;
     }
 }
@@ -89,7 +93,8 @@ static void pt_battery_replace_method(Class cls, SEL origSel, IMP hookIMP, IMP *
 @implementation BatteryLevelLoader
 + (void)load {
     pt_ensure_playloader_early_init();
-    if (!pt_is_bypass_enabled()) {
+    [PTSafeMode.shared ensureEvaluatedForCurrentProcess];
+    if ([PTSafeMode isActive] || !pt_is_bypass_enabled()) {
         return;
     }
     Class uiDeviceCls = objc_getClass("UIDevice");

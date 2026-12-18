@@ -13,6 +13,7 @@
 #import "CoreFoundation/CFRunLoop.h"
 #import "../../Subsystems/PTTelemetryShm.h"
 #import <PlayTools/PlayTools-Swift.h>
+#import <mach/mach_time.h>
 #import <math.h>
 #import <os/lock.h>
 #include <string.h>
@@ -37,27 +38,80 @@ static uint64_t s_producerActiveMask = 0;
 static uint64_t s_mainBusyMask = 0;
 static uint64_t s_slotGenerations[PT_MAX_FAKE_TOUCHES] = {0};
 static pt_pending_touch_op_t s_pendingOps[PT_MAX_PENDING_OPS];
-static UIWindow *s_pendingWindows[PT_MAX_PENDING_OPS] = {nil};
-static UIView *s_pendingViews[PT_MAX_PENDING_OPS] = {nil};
+static void *s_pendingWindowRefs[PT_MAX_PENDING_OPS] = {NULL};
+static void *s_pendingViewRefs[PT_MAX_PENDING_OPS] = {NULL};
 static uint32_t s_pendingCount = 0U;
 static BOOL s_runloopSignaled = NO;
 static uint64_t s_pendingForcedEndMask = 0ULL;
 static uint64_t s_pendingForcedEndGen[PT_MAX_FAKE_TOUCHES] = {0};
 
-static void pt_remove_pending_op_at_locked(uint32_t idx) {
+static void pt_release_ui_refs_on_main(void * const *refs, size_t count) {
+    if (count == 0U) {
+        return;
+    }
+    if ([NSThread isMainThread]) {
+        for (size_t i = 0; i < count; i++) {
+            if (refs[i] != NULL) {
+                id obj = (__bridge_transfer id)refs[i];
+                (void)obj;
+            }
+        }
+        return;
+    }
+    CFMutableArrayRef box = CFArrayCreateMutable(NULL, (CFIndex)count, NULL);
+    for (size_t i = 0; i < count; i++) {
+        if (refs[i] != NULL) {
+            if (box != NULL) {
+                CFArrayAppendValue(box, refs[i]);
+            } else {
+                // Best-effort fallback if CFArray allocation fails.
+                id obj = (__bridge_transfer id)refs[i];
+                (void)obj;
+            }
+        }
+    }
+    if (box != NULL) {
+        if (CFArrayGetCount(box) == 0) {
+            CFRelease(box);
+            return;
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            CFIndex n = CFArrayGetCount(box);
+            for (CFIndex i = 0; i < n; i++) {
+                id obj = (__bridge_transfer id)CFArrayGetValueAtIndex(box, i);
+                (void)obj;
+            }
+            CFRelease(box);
+        });
+    }
+}
+
+static void pt_collect_release_ref(void *ref, void **releaseRefs, uint32_t *releaseCount, uint32_t releaseCap) {
+    if (ref == NULL || releaseRefs == NULL || releaseCount == NULL) {
+        return;
+    }
+    if (*releaseCount < releaseCap) {
+        releaseRefs[(*releaseCount)++] = ref;
+    }
+}
+
+static void pt_remove_pending_op_at_locked(uint32_t idx,
+                                            void **releaseRefs,
+                                            uint32_t *releaseCount,
+                                            uint32_t releaseCap) {
     if (idx >= s_pendingCount) {
         return;
     }
+    pt_collect_release_ref(s_pendingWindowRefs[idx], releaseRefs, releaseCount, releaseCap);
+    pt_collect_release_ref(s_pendingViewRefs[idx], releaseRefs, releaseCount, releaseCap);
     uint32_t last = s_pendingCount - 1U;
     if (idx < last) {
         memmove(&s_pendingOps[idx], &s_pendingOps[idx + 1U], (size_t)(last - idx) * sizeof(pt_pending_touch_op_t));
-        for (uint32_t j = idx; j < last; j++) {
-            s_pendingWindows[j] = s_pendingWindows[j + 1U];
-            s_pendingViews[j] = s_pendingViews[j + 1U];
-        }
+        memmove(&s_pendingWindowRefs[idx], &s_pendingWindowRefs[idx + 1U], (size_t)(last - idx) * sizeof(void *));
+        memmove(&s_pendingViewRefs[idx], &s_pendingViewRefs[idx + 1U], (size_t)(last - idx) * sizeof(void *));
     }
-    s_pendingWindows[last] = nil;
-    s_pendingViews[last] = nil;
+    s_pendingWindowRefs[last] = NULL;
+    s_pendingViewRefs[last] = NULL;
     s_pendingCount = last;
 }
 
@@ -65,9 +119,60 @@ static void pt_remove_pending_op_at_locked(uint32_t idx) {
 static UITouch *s_mainTouches[PT_MAX_FAKE_TOUCHES] = {nil};
 static uint64_t s_mainGenerations[PT_MAX_FAKE_TOUCHES] = {0};
 static CGPoint s_mainLastPoint[PT_MAX_FAKE_TOUCHES];
+static CGPoint s_slotBeganPoint[PT_MAX_FAKE_TOUCHES];
+static BOOL s_slotDraggedBeyondTap[PT_MAX_FAKE_TOUCHES] = {NO};
+static uint64_t s_mainUnflushedMask = 0ULL;
+
+static __weak UIWindow *s_lastTapWindow = nil;
+static CGPoint s_lastTapPoint;
+static uint64_t s_lastTapMachTime = 0ULL;
+static NSUInteger s_lastTapCount = 0U;
 
 static CFRunLoopSourceRef s_source = NULL;
 static CFRunLoopRef s_mainLoop = NULL;
+
+static mach_timebase_info_data_t pt_cached_timebase(void) {
+    static mach_timebase_info_data_t s_tb;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        mach_timebase_info(&s_tb);
+        if (s_tb.denom == 0U) {
+            s_tb.numer = 1U;
+            s_tb.denom = 1U;
+        }
+    });
+    return s_tb;
+}
+
+static NSTimeInterval pt_mach_time_to_uptime_seconds(uint64_t machTime) {
+    mach_timebase_info_data_t tb = pt_cached_timebase();
+    return ((double)machTime * (double)tb.numer / (double)tb.denom) * 1e-9;
+}
+
+static void pt_set_uievent_hid_and_ts(UIEvent *event, IOHIDEventRef handEvent, NSTimeInterval ts) {
+    static dispatch_once_t onceToken;
+    static SEL s_hidSel = NULL;
+    static SEL s_tsSel = NULL;
+    dispatch_once(&onceToken, ^{
+        Class cls = [UIEvent class];
+        if ([cls instancesRespondToSelector:@selector(_setHIDEvent:)] ||
+            class_respondsToSelector(cls, @selector(_setHIDEvent:))) {
+            s_hidSel = @selector(_setHIDEvent:);
+        } else if (class_respondsToSelector(cls, sel_registerName("_setHidEvent:"))) {
+            s_hidSel = sel_registerName("_setHidEvent:");
+        }
+        if ([cls instancesRespondToSelector:@selector(_setTimestamp:)] ||
+            class_respondsToSelector(cls, @selector(_setTimestamp:))) {
+            s_tsSel = @selector(_setTimestamp:);
+        }
+    });
+    if (handEvent != NULL && s_hidSel != NULL && [event respondsToSelector:s_hidSel]) {
+        ((void (*)(id, SEL, void *))objc_msgSend)(event, s_hidSel, handEvent);
+    }
+    if (s_tsSel != NULL && [event respondsToSelector:s_tsSel]) {
+        ((void (*)(id, SEL, NSTimeInterval))objc_msgSend)(event, s_tsSel, ts);
+    }
+}
 
 static void pt_release_abandoned_slot(uint32_t slot, uint64_t generation) {
     if (slot >= PT_MAX_FAKE_TOUCHES) {
@@ -82,22 +187,56 @@ static void pt_release_abandoned_slot(uint32_t slot, uint64_t generation) {
 }
 
 static void pt_flush_main_touches(void) {
+    // Transition active touches that were NOT modified in this batch to Stationary
+    // without bumping their timestamps or creating throwaway HID events.
+    for (uint32_t i = 0; i < PT_MAX_FAKE_TOUCHES; i++) {
+        UITouch *t = s_mainTouches[i];
+        if (t == nil || (s_mainUnflushedMask & (1ULL << i)) != 0ULL) {
+            continue;
+        }
+        UITouchPhase p = t.phase;
+        if (p == UITouchPhaseBegan || p == UITouchPhaseMoved) {
+            [t setPhase:UITouchPhaseStationary];
+        }
+    }
+
+    uint64_t nowMach = mach_absolute_time();
+    NSTimeInterval eventTs = pt_mach_time_to_uptime_seconds(nowMach);
+
+    UITouch * __strong activeTouches[PT_MAX_FAKE_TOUCHES];
+    uint32_t activeSlots[PT_MAX_FAKE_TOUCHES];
+    uint32_t activeCount = 0U;
+    for (uint32_t i = 0; i < PT_MAX_FAKE_TOUCHES; i++) {
+        UITouch *t = s_mainTouches[i];
+        if (t != nil) {
+            if ((s_mainUnflushedMask & (1ULL << i)) != 0ULL) {
+                [t setTimestamp:eventTs];
+            }
+            activeTouches[activeCount] = t;
+            activeSlots[activeCount] = i;
+            activeCount++;
+        }
+    }
+
     UIApplication *app = [UIApplication sharedApplication];
     UIEvent *event = [app _touchesEvent];
-    if (event != nil) {
+    if (event != nil && activeCount > 0U) {
+        IOHIDEventRef handEvent = kif_IOHIDEventWithTouchesAndSlots(activeTouches, activeSlots, activeCount, nowMach);
         [event _clearTouches];
-
-        BOOL hasAny = NO;
-        for (uint32_t i = 0; i < PT_MAX_FAKE_TOUCHES; i++) {
-            UITouch *t = s_mainTouches[i];
-            if (t != nil) {
-                [event _addTouch:t forDelayedDelivery:NO];
-                hasAny = YES;
+        pt_set_uievent_hid_and_ts(event, handEvent, eventTs);
+        for (uint32_t k = 0U; k < activeCount; k++) {
+            if (handEvent != NULL) {
+                [activeTouches[k] _setHidEvent:handEvent];
             }
+            [event _addTouch:activeTouches[k] forDelayedDelivery:NO];
         }
-        if (hasAny) {
-            [app sendEvent:event];
+        [app sendEvent:event];
+        if (handEvent != NULL) {
+            CFRelease(handEvent);
         }
+    }
+    for (uint32_t k = 0U; k < activeCount; k++) {
+        activeTouches[k] = nil;
     }
 
     uint64_t finishedSlots[PT_MAX_FAKE_TOUCHES];
@@ -109,17 +248,22 @@ static void pt_flush_main_touches(void) {
         }
         UITouchPhase p = t.phase;
         if (p == UITouchPhaseEnded || p == UITouchPhaseCancelled) {
+            if (p == UITouchPhaseEnded && !s_slotDraggedBeyondTap[i]) {
+                s_lastTapWindow = t.window;
+                s_lastTapPoint = s_mainLastPoint[i];
+                s_lastTapMachTime = nowMach;
+                s_lastTapCount = t.tapCount;
+            }
             finishedSlots[i] = s_mainGenerations[i];
             finishedMask |= (1ULL << i);
             s_mainTouches[i] = nil;
             s_mainGenerations[i] = 0;
             s_mainLastPoint[i] = CGPointZero;
-        } else if (p == UITouchPhaseBegan || p == UITouchPhaseMoved) {
-            // Transition non-ended touches to Stationary after flush so idle fingers
-            // do not repeatedly emit Began or Moved on subsequent events.
-            [t pm_kif_setPhaseAndUpdateTimestamp:UITouchPhaseStationary fingerIndex:i];
+            s_slotBeganPoint[i] = CGPointZero;
+            s_slotDraggedBeyondTap[i] = NO;
         }
     }
+    s_mainUnflushedMask = 0ULL;
 
     if (finishedMask != 0) {
         os_unfair_lock_lock(&s_touchLock);
@@ -137,8 +281,8 @@ static void pt_flush_main_touches(void) {
 static void eventSendCallback(void *info) {
     (void)info;
     pt_pending_touch_op_t ops[PT_MAX_PENDING_OPS];
-    UIWindow *opWindows[PT_MAX_PENDING_OPS];
-    UIView *opViews[PT_MAX_PENDING_OPS];
+    void *opWindowRefs[PT_MAX_PENDING_OPS] = {NULL};
+    void *opViewRefs[PT_MAX_PENDING_OPS] = {NULL};
     uint32_t count = 0U;
 
     uint64_t forcedEndMask = 0ULL;
@@ -154,12 +298,10 @@ static void eventSendCallback(void *info) {
     count = s_pendingCount;
     if (count > 0U) {
         memcpy(ops, s_pendingOps, count * sizeof(pt_pending_touch_op_t));
-        for (uint32_t i = 0; i < count; i++) {
-            opWindows[i] = s_pendingWindows[i];
-            opViews[i] = s_pendingViews[i];
-            s_pendingWindows[i] = nil;
-            s_pendingViews[i] = nil;
-        }
+        memcpy(opWindowRefs, s_pendingWindowRefs, count * sizeof(void *));
+        memcpy(opViewRefs, s_pendingViewRefs, count * sizeof(void *));
+        memset(s_pendingWindowRefs, 0, count * sizeof(void *));
+        memset(s_pendingViewRefs, 0, count * sizeof(void *));
         s_pendingCount = 0U;
     }
     os_unfair_lock_unlock(&s_touchLock);
@@ -173,10 +315,10 @@ static void eventSendCallback(void *info) {
     uint32_t processedCount = 0U;
     for (uint32_t i = 0; i < count; i++) {
         pt_pending_touch_op_t op = ops[i];
-        UIWindow *opWindow = opWindows[i];
-        UIView *opView = opViews[i];
-        opWindows[i] = nil;
-        opViews[i] = nil;
+        UIWindow *opWindow = (__bridge_transfer UIWindow *)opWindowRefs[i];
+        UIView *opView = (__bridge_transfer UIView *)opViewRefs[i];
+        opWindowRefs[i] = NULL;
+        opViewRefs[i] = NULL;
         uint32_t slot = op.slotId;
         if (slot >= PT_MAX_FAKE_TOUCHES) {
             continue;
@@ -185,7 +327,8 @@ static void eventSendCallback(void *info) {
             if (s_mainTouches[slot] != nil) {
                 UITouch *prev = s_mainTouches[slot];
                 if (prev.phase != UITouchPhaseEnded && prev.phase != UITouchPhaseCancelled) {
-                    [prev pm_kif_setPhaseAndUpdateTimestamp:UITouchPhaseCancelled fingerIndex:slot];
+                    [prev setPhase:UITouchPhaseCancelled];
+                    s_mainUnflushedMask |= (1ULL << slot);
                 }
                 pt_flush_main_touches();
                 dirty = NO;
@@ -195,17 +338,40 @@ static void eventSendCallback(void *info) {
                 pt_release_abandoned_slot(slot, op.generation);
                 continue;
             }
-            CGPoint pointInWindow = CGPointMake(op.point.x - targetWindow.frame.origin.x,
-                                                op.point.y - targetWindow.frame.origin.y);
+            CGPoint pointInWindow = [targetWindow convertPoint:op.point fromWindow:nil];
             UIView *targetView = opView ?: [targetWindow hitTest:pointInWindow withEvent:nil];
+            BOOL isFirstForView = YES;
+            if (targetView != nil) {
+                for (uint32_t j = 0U; j < PT_MAX_FAKE_TOUCHES; j++) {
+                    UITouch *active = s_mainTouches[j];
+                    if (active != nil && active.view == targetView) {
+                        isFirstForView = NO;
+                        break;
+                    }
+                }
+            }
+            NSUInteger tapCount = 1U;
+            if (s_lastTapWindow == targetWindow && s_lastTapMachTime > 0ULL) {
+                uint64_t nowMach = mach_absolute_time();
+                NSTimeInterval dt = pt_mach_time_to_uptime_seconds(nowMach - s_lastTapMachTime);
+                if (dt >= 0.0 && dt <= 0.30 &&
+                    hypot(op.point.x - s_lastTapPoint.x, op.point.y - s_lastTapPoint.y) <= 45.0) {
+                    tapCount = (s_lastTapCount < 10U) ? (s_lastTapCount + 1U) : 10U;
+                }
+            }
             UITouch *touch = [[UITouch alloc] pm_kif_initAtPoint:pointInWindow
                                                         inWindow:targetWindow
                                                           onView:targetView
-                                                     fingerIndex:slot];
+                                                     fingerIndex:slot
+                                             isFirstTouchForView:isFirstForView
+                                                        tapCount:tapCount];
             if (touch != nil) {
                 s_mainTouches[slot] = touch;
                 s_mainGenerations[slot] = op.generation;
                 s_mainLastPoint[slot] = op.point;
+                s_slotBeganPoint[slot] = pointInWindow;
+                s_slotDraggedBeyondTap[slot] = NO;
+                s_mainUnflushedMask |= (1ULL << slot);
                 if (op.enqueueContinuousNs > maxProcessedEnqueueNs) {
                     maxProcessedEnqueueNs = op.enqueueContinuousNs;
                 }
@@ -232,9 +398,9 @@ static void eventSendCallback(void *info) {
             }
         }
 
-        // Preserve strict Began -> Moved/Ended ordering even when a fast tap completes
-        // between two main-runloop passes.
-        if (touch.phase == UITouchPhaseBegan) {
+        // Preserve strict phase progression by flushing unflushed state for this slot
+        // before overwriting location or phase on the same touch.
+        if ((s_mainUnflushedMask & (1ULL << slot)) != 0ULL) {
             pt_flush_main_touches();
             dirty = NO;
             touch = (s_mainGenerations[slot] == op.generation) ? s_mainTouches[slot] : nil;
@@ -245,11 +411,22 @@ static void eventSendCallback(void *info) {
 
         UIWindow *touchWindow = touch.window;
         CGPoint pointInWindow = touchWindow != nil
-            ? CGPointMake(op.point.x - touchWindow.frame.origin.x,
-                          op.point.y - touchWindow.frame.origin.y)
+            ? [touchWindow convertPoint:op.point fromWindow:nil]
             : op.point;
         [touch pm_kif_setLocationInWindow:pointInWindow];
-        [touch pm_kif_setPhaseAndUpdateTimestamp:op.phase fingerIndex:slot];
+        [touch setPhase:op.phase];
+        if (op.phase == UITouchPhaseMoved) {
+            [touch pm_kif_applyFakeRadiusForFingerIndex:slot isMoved:YES];
+            double dist = hypot(pointInWindow.x - s_slotBeganPoint[slot].x,
+                                pointInWindow.y - s_slotBeganPoint[slot].y);
+            if (dist > 10.0) {
+                [touch setIsTap:NO];
+            }
+            if (dist > 45.0) {
+                s_slotDraggedBeyondTap[slot] = YES;
+            }
+        }
+        s_mainUnflushedMask |= (1ULL << slot);
         s_mainLastPoint[slot] = op.point;
         if (op.enqueueContinuousNs > maxProcessedEnqueueNs) {
             maxProcessedEnqueueNs = op.enqueueContinuousNs;
@@ -271,7 +448,8 @@ static void eventSendCallback(void *info) {
             UITouch *t = s_mainTouches[slot];
             if (t != nil && s_mainGenerations[slot] == forcedEndGens[slot]) {
                 if (t.phase != UITouchPhaseEnded && t.phase != UITouchPhaseCancelled) {
-                    [t pm_kif_setPhaseAndUpdateTimestamp:UITouchPhaseCancelled fingerIndex:slot];
+                    [t setPhase:UITouchPhaseCancelled];
+                    s_mainUnflushedMask |= (1ULL << slot);
                 }
                 dirty = YES;
             }
@@ -345,11 +523,15 @@ static void eventSendCallback(void *info) {
         s_mainBusyMask |= (1ULL << chosenSlot);
         uint64_t gen = ++s_slotGenerations[chosenSlot];
 
+        void *winRef = window != nil ? (__bridge_retained void *)window : NULL;
+        void *viewRef = view != nil ? (__bridge_retained void *)view : NULL;
+        void *releaseRefs[PT_MAX_PENDING_OPS * 2U];
+        uint32_t releaseCount = 0U;
         if (s_pendingCount >= PT_MAX_PENDING_OPS) {
             BOOL freedSlot = NO;
             for (uint32_t k = 0; k < s_pendingCount; k++) {
                 if (s_pendingOps[k].phase == UITouchPhaseMoved) {
-                    pt_remove_pending_op_at_locked(k);
+                    pt_remove_pending_op_at_locked(k, releaseRefs, &releaseCount, PT_MAX_PENDING_OPS * 2U);
                     freedSlot = YES;
                     break;
                 }
@@ -358,6 +540,9 @@ static void eventSendCallback(void *info) {
                 s_producerActiveMask &= ~(1ULL << chosenSlot);
                 s_mainBusyMask &= ~(1ULL << chosenSlot);
                 os_unfair_lock_unlock(&s_touchLock);
+                pt_collect_release_ref(winRef, releaseRefs, &releaseCount, PT_MAX_PENDING_OPS * 2U);
+                pt_collect_release_ref(viewRef, releaseRefs, &releaseCount, PT_MAX_PENDING_OPS * 2U);
+                pt_release_ui_refs_on_main(releaseRefs, releaseCount);
                 return -1;
             }
         }
@@ -369,11 +554,12 @@ static void eventSendCallback(void *info) {
             .point = point,
             .enqueueContinuousNs = pt_telemetry_continuous_ns_now(),
         };
-        s_pendingWindows[dstIdx] = window;
-        s_pendingViews[dstIdx] = view;
+        s_pendingWindowRefs[dstIdx] = winRef;
+        s_pendingViewRefs[dstIdx] = viewRef;
         BOOL shouldWake = !s_runloopSignaled;
         s_runloopSignaled = YES;
         os_unfair_lock_unlock(&s_touchLock);
+        pt_release_ui_refs_on_main(releaseRefs, releaseCount);
 
         if (shouldWake) {
             CFRunLoopSourceSignal(s_source);
@@ -387,31 +573,53 @@ static void eventSendCallback(void *info) {
     }
     uint32_t slot = (uint32_t)pointId;
 
+    void *winRef = window != nil ? (__bridge_retained void *)window : NULL;
+    void *viewRef = view != nil ? (__bridge_retained void *)view : NULL;
+    void *releaseRefs[PT_MAX_PENDING_OPS * 2U + 2U];
+    uint32_t releaseCount = 0U;
+
     os_unfair_lock_lock(&s_touchLock);
     if ((s_producerActiveMask & (1ULL << slot)) == 0) {
         os_unfair_lock_unlock(&s_touchLock);
+        pt_collect_release_ref(winRef, releaseRefs, &releaseCount, PT_MAX_PENDING_OPS * 2U + 2U);
+        pt_collect_release_ref(viewRef, releaseRefs, &releaseCount, PT_MAX_PENDING_OPS * 2U + 2U);
+        pt_release_ui_refs_on_main(releaseRefs, releaseCount);
         return -1;
     }
     uint64_t gen = s_slotGenerations[slot];
 
     BOOL coalesced = NO;
     if (phase == UITouchPhaseMoved && s_pendingCount > 0U) {
+        uint32_t slotMoveCount = 0U;
+        uint32_t lastMoveIdx = UINT32_MAX;
         for (uint32_t idx = s_pendingCount; idx > 0U; idx--) {
             uint32_t i = idx - 1U;
             if (s_pendingOps[i].slotId == slot && s_pendingOps[i].generation == gen) {
                 if (s_pendingOps[i].phase == UITouchPhaseMoved) {
-                    s_pendingOps[i].point = point;
-                    s_pendingOps[i].enqueueContinuousNs = pt_telemetry_continuous_ns_now();
-                    if (window != nil) {
-                        s_pendingWindows[i] = window;
+                    slotMoveCount++;
+                    if (lastMoveIdx == UINT32_MAX) {
+                        lastMoveIdx = i;
                     }
-                    if (view != nil) {
-                        s_pendingViews[i] = view;
-                    }
-                    coalesced = YES;
+                } else {
+                    break;
                 }
-                break;
             }
+        }
+        if (lastMoveIdx != UINT32_MAX &&
+            (s_pendingCount >= (PT_MAX_PENDING_OPS / 2U) || slotMoveCount >= 4U)) {
+            s_pendingOps[lastMoveIdx].point = point;
+            s_pendingOps[lastMoveIdx].enqueueContinuousNs = pt_telemetry_continuous_ns_now();
+            if (winRef != NULL) {
+                pt_collect_release_ref(s_pendingWindowRefs[lastMoveIdx], releaseRefs, &releaseCount, PT_MAX_PENDING_OPS * 2U + 2U);
+                s_pendingWindowRefs[lastMoveIdx] = winRef;
+                winRef = NULL;
+            }
+            if (viewRef != NULL) {
+                pt_collect_release_ref(s_pendingViewRefs[lastMoveIdx], releaseRefs, &releaseCount, PT_MAX_PENDING_OPS * 2U + 2U);
+                s_pendingViewRefs[lastMoveIdx] = viewRef;
+                viewRef = NULL;
+            }
+            coalesced = YES;
         }
     }
 
@@ -426,13 +634,15 @@ static void eventSendCallback(void *info) {
                 .point = point,
                 .enqueueContinuousNs = pt_telemetry_continuous_ns_now(),
             };
-            s_pendingWindows[dstIdx] = window;
-            s_pendingViews[dstIdx] = view;
+            s_pendingWindowRefs[dstIdx] = winRef;
+            s_pendingViewRefs[dstIdx] = viewRef;
+            winRef = NULL;
+            viewRef = NULL;
         } else if (isTerminal) {
             BOOL freedSlot = NO;
             for (uint32_t k = 0; k < s_pendingCount; k++) {
                 if (s_pendingOps[k].phase == UITouchPhaseMoved) {
-                    pt_remove_pending_op_at_locked(k);
+                    pt_remove_pending_op_at_locked(k, releaseRefs, &releaseCount, PT_MAX_PENDING_OPS * 2U + 2U);
                     freedSlot = YES;
                     break;
                 }
@@ -446,8 +656,10 @@ static void eventSendCallback(void *info) {
                     .point = point,
                     .enqueueContinuousNs = pt_telemetry_continuous_ns_now(),
                 };
-                s_pendingWindows[dstIdx] = window;
-                s_pendingViews[dstIdx] = view;
+                s_pendingWindowRefs[dstIdx] = winRef;
+                s_pendingViewRefs[dstIdx] = viewRef;
+                winRef = NULL;
+                viewRef = NULL;
             } else {
                 // Cancel an un-flushed Began in-place instead of clobbering another slot.
                 BOOL cancelledQueuedBegan = NO;
@@ -457,7 +669,7 @@ static void eventSendCallback(void *info) {
                         if (s_pendingOps[idx].phase == UITouchPhaseBegan) {
                             cancelledQueuedBegan = YES;
                         }
-                        pt_remove_pending_op_at_locked(idx);
+                        pt_remove_pending_op_at_locked(idx, releaseRefs, &releaseCount, PT_MAX_PENDING_OPS * 2U + 2U);
                     }
                 }
                 if (cancelledQueuedBegan) {
@@ -471,6 +683,8 @@ static void eventSendCallback(void *info) {
             }
         }
     }
+    pt_collect_release_ref(winRef, releaseRefs, &releaseCount, PT_MAX_PENDING_OPS * 2U + 2U);
+    pt_collect_release_ref(viewRef, releaseRefs, &releaseCount, PT_MAX_PENDING_OPS * 2U + 2U);
 
     if (isTerminal) {
         s_producerActiveMask &= ~(1ULL << slot);
@@ -478,6 +692,7 @@ static void eventSendCallback(void *info) {
     BOOL shouldWake = !s_runloopSignaled;
     s_runloopSignaled = YES;
     os_unfair_lock_unlock(&s_touchLock);
+    pt_release_ui_refs_on_main(releaseRefs, releaseCount);
 
     if (shouldWake) {
         CFRunLoopSourceSignal(s_source);

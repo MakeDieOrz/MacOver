@@ -39,8 +39,17 @@ public final class PlayKeychain: NSObject, @unchecked Sendable {
     // Emulates SecItemAdd, SecItemUpdate, SecItemDelete and SecItemCopyMatching
     // Store the entire dictionary as a plist
     // SecItemAdd(CFDictionaryRef attributes, CFTypeRef *result)
+    private static func isPasswordClass(_ classType: String?) -> Bool {
+        classType == (kSecClassGenericPassword as String) || classType == (kSecClassInternetPassword as String)
+    }
+
     @objc static public func add(_ attributes: NSDictionary,
                                  result: UnsafeMutableRawPointer?) -> OSStatus {
+        let wantsRef = flag(attributes, kSecReturnRef)
+        if wantsRef, isPasswordClass(attributes[kSecClass as String] as? String) {
+            return errSecParam
+        }
+
         let (status, insertedDict) = playChainDB.insertWithStatus(attributes)
         guard status == errSecSuccess, let keychainDict = insertedDict else {
             debugLogger("Failed to write keychain file (status: \(status))")
@@ -51,7 +60,7 @@ public final class PlayKeychain: NSObject, @unchecked Sendable {
         let wantsReturn =
             flag(attributes, kSecReturnAttributes) ||
             flag(attributes, kSecReturnData) ||
-            flag(attributes, kSecReturnRef) ||
+            wantsRef ||
             flag(attributes, kSecReturnPersistentRef)
 
         guard wantsReturn, let result else {
@@ -106,6 +115,7 @@ public final class PlayKeychain: NSObject, @unchecked Sendable {
     ) -> NSMutableDictionary {
         let dict = flags.attributes ? NSMutableDictionary(dictionary: item) : NSMutableDictionary()
         dict.removeObject(forKey: PlayKeychainDB.internalPrivateKeyColumn)
+        dict.removeObject(forKey: PlayKeychainDB.internalAccessControlFlagsColumn)
         let storedTokenID = item[PlayKeychainDB.internalTokenIDColumn] as? String
         dict.removeObject(forKey: PlayKeychainDB.internalTokenIDColumn)
         if flags.attributes, let storedTokenID, dict[kSecAttrTokenID as String] == nil {
@@ -219,6 +229,8 @@ public final class PlayKeychain: NSObject, @unchecked Sendable {
 
     nonisolated(unsafe) private static let persistedKeyAttributeKeys: [CFString] = [
         kSecAttrAccessGroup,
+        kSecAttrAccessControl,
+        kSecAttrSynchronizable,
         kSecAttrApplicationLabel,
         kSecAttrApplicationTag,
         kSecAttrEffectiveKeySize,
@@ -326,6 +338,13 @@ public final class PlayKeychain: NSObject, @unchecked Sendable {
         return false
     }
 
+    private static func resolvedIsPermanent(topLevel: NSDictionary, subAttrs: [String: Any]) -> Bool {
+        if subAttrs[kSecAttrIsPermanent as String] != nil {
+            return flag(subAttrs as NSDictionary, kSecAttrIsPermanent)
+        }
+        return flag(topLevel, kSecAttrIsPermanent)
+    }
+
     @objc static public func keyCreateRandomKey(_ parameters: NSDictionary,
                                                 error: UnsafeMutableRawPointer?)
     -> UnsafeMutableRawPointer? {
@@ -333,6 +352,7 @@ public final class PlayKeychain: NSObject, @unchecked Sendable {
         // If it is, set it to 0 before forwarding the call to SecKeyCreateRandomKey,
         // and then add the key to the keychain db with the original attributes (with kSecAttrIsPermanent set to 1)
         let rawPrivateKeyAttrs = parameters[kSecPrivateKeyAttrs as String] as? [String: Any] ?? [:]
+        let rawPublicKeyAttrs = parameters[kSecPublicKeyAttrs as String] as? [String: Any] ?? [:]
         let isSecureEnclave = PTPlayChainSecureEnclaveRegistry.parametersRequestSecureEnclave(parameters)
         if isSecureEnclave && !isSupportedSecureEnclaveKey(parameters) {
             if let error, let cfErr = makeCFError(status: errSecParam) {
@@ -340,9 +360,10 @@ public final class PlayKeychain: NSObject, @unchecked Sendable {
             }
             return nil
         }
-        let isPermanent = flag(rawPrivateKeyAttrs as NSDictionary, kSecAttrIsPermanent) ||
-            flag(parameters, kSecAttrIsPermanent)
-        let privateKeyAttrs = sanitizedKeySubAttrs(rawPrivateKeyAttrs, forceNonPermanent: isPermanent)
+        let privateIsPermanent = resolvedIsPermanent(topLevel: parameters, subAttrs: rawPrivateKeyAttrs)
+        let publicIsPermanent = rawPublicKeyAttrs[kSecAttrIsPermanent as String] != nil &&
+            flag(rawPublicKeyAttrs as NSDictionary, kSecAttrIsPermanent)
+        let privateKeyAttrs = sanitizedKeySubAttrs(rawPrivateKeyAttrs, forceNonPermanent: true)
 
         var parametersCopy = parameters as? [String: Any] ?? [:]
         parametersCopy.removeValue(forKey: kSecAttrIsPermanent as String)
@@ -369,7 +390,9 @@ public final class PlayKeychain: NSObject, @unchecked Sendable {
             }
             return nil
         }
-        if isPermanent {
+        var itemsToInsert: [NSDictionary] = []
+        var privKeyDictForMeta: [String: Any]?
+        if privateIsPermanent {
             var exportError: Unmanaged<CFError>?
             guard let extData = SecKeyCopyExternalRepresentation(key, &exportError) as? Data else {
                 if let err = exportError {
@@ -402,7 +425,26 @@ public final class PlayKeychain: NSObject, @unchecked Sendable {
             if isSecureEnclave {
                 keychainDict[PlayKeychainDB.internalTokenIDColumn] = kSecAttrTokenIDSecureEnclave as String
             }
-            let (insertStatus, insertedItem) = playChainDB.insertWithStatus(keychainDict as NSDictionary)
+            itemsToInsert.append(keychainDict as NSDictionary)
+            privKeyDictForMeta = keychainDict
+        }
+        if publicIsPermanent,
+           let pubKey = SecKeyCopyPublicKey(key),
+           let pubData = SecKeyCopyExternalRepresentation(pubKey, nil) as? Data {
+            var pubDict = [String: Any]()
+            pubDict[kSecClass as String] = kSecClassKey
+            pubDict[kSecAttrKeyType as String] = parameters[kSecAttrKeyType as String]
+            pubDict[kSecAttrKeyClass as String] = kSecAttrKeyClassPublic
+            pubDict[kSecAttrIsPermanent as String] = true
+            copyPersistedKeyAttributes(from: parameters, subAttrs: rawPublicKeyAttrs, into: &pubDict)
+            mergeGeneratedKeyMetadata(from: pubKey, into: &pubDict)
+            pubDict["type"] = pubDict[kSecAttrKeyType as String]
+            pubDict["kcls"] = kSecAttrKeyClassPublic
+            pubDict[kSecValueData as String] = pubData
+            itemsToInsert.append(pubDict as NSDictionary)
+        }
+        if !itemsToInsert.isEmpty {
+            let (insertStatus, insertedItems) = playChainDB.insertBatchWithStatus(itemsToInsert)
             guard insertStatus == errSecSuccess else {
                 debugLogger("Failed to write keychain file (status: \(insertStatus))")
                 if let error, let cfErr = makeCFError(status: insertStatus) {
@@ -410,12 +452,15 @@ public final class PlayKeychain: NSObject, @unchecked Sendable {
                 }
                 return nil
             }
-            let persistedSource = (insertedItem as? [String: Any]) ?? keychainDict
-            PTPlayChainSecureEnclaveRegistry.setPersistedAttributes(
-                buildPersistedAttributesMetadata(from: persistedSource, permanentFallback: true),
-                for: key
-            )
-        } else {
+            if privateIsPermanent {
+                let persistedSource = (insertedItems?.first as? [String: Any]) ?? privKeyDictForMeta ?? [:]
+                PTPlayChainSecureEnclaveRegistry.setPersistedAttributes(
+                    buildPersistedAttributesMetadata(from: persistedSource, permanentFallback: true),
+                    for: key
+                )
+            }
+        }
+        if !privateIsPermanent {
             var metaSource = [String: Any]()
             copyPersistedKeyAttributes(from: parameters, subAttrs: rawPrivateKeyAttrs, into: &metaSource)
             mergeGeneratedKeyMetadata(from: key, into: &metaSource)
@@ -438,15 +483,10 @@ public final class PlayKeychain: NSObject, @unchecked Sendable {
         if isSecureEnclave && !isSupportedSecureEnclaveKey(parameters) {
             return errSecParam
         }
-        var isPermanent = flag(parameters, kSecAttrIsPermanent)
         let rawPrivateKeyAttrs = parameters[kSecPrivateKeyAttrs as String] as? [String: Any] ?? [:]
-        if flag(rawPrivateKeyAttrs as NSDictionary, kSecAttrIsPermanent) {
-            isPermanent = true
-        }
         let rawPublicKeyAttrs = parameters[kSecPublicKeyAttrs as String] as? [String: Any] ?? [:]
-        if flag(rawPublicKeyAttrs as NSDictionary, kSecAttrIsPermanent) {
-            isPermanent = true
-        }
+        let privateIsPermanent = resolvedIsPermanent(topLevel: parameters, subAttrs: rawPrivateKeyAttrs)
+        let publicIsPermanent = resolvedIsPermanent(topLevel: parameters, subAttrs: rawPublicKeyAttrs)
         let privateKeyAttrs = sanitizedKeySubAttrs(rawPrivateKeyAttrs, forceNonPermanent: true)
         let publicKeyAttrs = sanitizedKeySubAttrs(rawPublicKeyAttrs, forceNonPermanent: true)
 
@@ -472,11 +512,12 @@ public final class PlayKeychain: NSObject, @unchecked Sendable {
         }
         newPrivateKey = generatedPrivateKey
         newPublicKey = generatedPublicKey
-        if isPermanent {
-            guard let publicKeyRef = newPublicKey,
-                  let privateKeyRef = newPrivateKey,
-                  let pubData = SecKeyCopyExternalRepresentation(publicKeyRef, nil) as? Data,
-                  let privData = SecKeyCopyExternalRepresentation(privateKeyRef, nil) as? Data else {
+
+        var itemsToInsert: [NSDictionary] = []
+        var publicKeyDictForMeta: [String: Any]?
+        var privateKeyDictForMeta: [String: Any]?
+        if publicIsPermanent {
+            guard let pubData = SecKeyCopyExternalRepresentation(generatedPublicKey, nil) as? Data else {
                 return errSecBadReq
             }
             var publicKeyDict = [String: Any]()
@@ -485,60 +526,76 @@ public final class PlayKeychain: NSObject, @unchecked Sendable {
             publicKeyDict[kSecAttrKeyClass as String] = kSecAttrKeyClassPublic
             publicKeyDict[kSecAttrIsPermanent as String] = true
             copyPersistedKeyAttributes(from: parameters, subAttrs: rawPublicKeyAttrs, into: &publicKeyDict)
-            mergeGeneratedKeyMetadata(from: publicKeyRef, into: &publicKeyDict)
+            mergeGeneratedKeyMetadata(from: generatedPublicKey, into: &publicKeyDict)
             publicKeyDict["type"] = publicKeyDict[kSecAttrKeyType as String]
             publicKeyDict["kcls"] = kSecAttrKeyClassPublic
             publicKeyDict[kSecValueData as String] = pubData
+            itemsToInsert.append(publicKeyDict as NSDictionary)
+            publicKeyDictForMeta = publicKeyDict
+        }
+        if privateIsPermanent {
+            guard let privData = SecKeyCopyExternalRepresentation(generatedPrivateKey, nil) as? Data else {
+                return errSecBadReq
+            }
             var privateKeyDict = [String: Any]()
             privateKeyDict[kSecClass as String] = kSecClassKey
             privateKeyDict[kSecAttrKeyType as String] = parameters[kSecAttrKeyType as String]
             privateKeyDict[kSecAttrKeyClass as String] = kSecAttrKeyClassPrivate
             privateKeyDict[kSecAttrIsPermanent as String] = true
             copyPersistedKeyAttributes(from: parameters, subAttrs: rawPrivateKeyAttrs, into: &privateKeyDict)
-            mergeGeneratedKeyMetadata(from: privateKeyRef, into: &privateKeyDict)
+            mergeGeneratedKeyMetadata(from: generatedPrivateKey, into: &privateKeyDict)
             privateKeyDict["type"] = privateKeyDict[kSecAttrKeyType as String]
             privateKeyDict["kcls"] = kSecAttrKeyClassPrivate
             privateKeyDict[kSecValueData as String] = privData
             if isSecureEnclave {
                 privateKeyDict[PlayKeychainDB.internalTokenIDColumn] = kSecAttrTokenIDSecureEnclave as String
             }
-            let (batchStatus, insertedItems) = playChainDB.insertBatchWithStatus([
-                publicKeyDict as NSDictionary,
-                privateKeyDict as NSDictionary
-            ])
+            itemsToInsert.append(privateKeyDict as NSDictionary)
+            privateKeyDictForMeta = privateKeyDict
+        }
+
+        var insertedByIdx: [[String: Any]] = []
+        if !itemsToInsert.isEmpty {
+            let (batchStatus, insertedItems) = playChainDB.insertBatchWithStatus(itemsToInsert)
             guard batchStatus == errSecSuccess else {
                 debugLogger("Failed to write key pair to keychain db (status: \(batchStatus))")
                 return batchStatus
             }
-            let pubSource = (insertedItems?.first as? [String: Any]) ?? publicKeyDict
+            insertedByIdx = (insertedItems ?? []).compactMap { $0 as? [String: Any] }
+        }
+        var insertCursor = 0
+        if publicIsPermanent {
+            let inserted = insertCursor < insertedByIdx.count ? insertedByIdx[insertCursor] : nil
+            let pubSource = inserted ?? publicKeyDictForMeta ?? [:]
+            insertCursor += 1
             PTPlayChainSecureEnclaveRegistry.setPersistedAttributes(
                 buildPersistedAttributesMetadata(from: pubSource, permanentFallback: true),
-                for: publicKeyRef
-            )
-            let privSource = (insertedItems?.dropFirst().first as? [String: Any]) ?? privateKeyDict
-            PTPlayChainSecureEnclaveRegistry.setPersistedAttributes(
-                buildPersistedAttributesMetadata(from: privSource, permanentFallback: true),
-                for: privateKeyRef
+                for: generatedPublicKey
             )
         } else {
-            if let pubKey = newPublicKey {
-                var pubMeta = [String: Any]()
-                copyPersistedKeyAttributes(from: parameters, subAttrs: rawPublicKeyAttrs, into: &pubMeta)
-                mergeGeneratedKeyMetadata(from: pubKey, into: &pubMeta)
-                PTPlayChainSecureEnclaveRegistry.setPersistedAttributes(
-                    buildPersistedAttributesMetadata(from: pubMeta, permanentFallback: false),
-                    for: pubKey
-                )
-            }
-            if let privKey = newPrivateKey {
-                var privMeta = [String: Any]()
-                copyPersistedKeyAttributes(from: parameters, subAttrs: rawPrivateKeyAttrs, into: &privMeta)
-                mergeGeneratedKeyMetadata(from: privKey, into: &privMeta)
-                PTPlayChainSecureEnclaveRegistry.setPersistedAttributes(
-                    buildPersistedAttributesMetadata(from: privMeta, permanentFallback: false),
-                    for: privKey
-                )
-            }
+            var pubMeta = [String: Any]()
+            copyPersistedKeyAttributes(from: parameters, subAttrs: rawPublicKeyAttrs, into: &pubMeta)
+            mergeGeneratedKeyMetadata(from: generatedPublicKey, into: &pubMeta)
+            PTPlayChainSecureEnclaveRegistry.setPersistedAttributes(
+                buildPersistedAttributesMetadata(from: pubMeta, permanentFallback: false),
+                for: generatedPublicKey
+            )
+        }
+        if privateIsPermanent {
+            let inserted = insertCursor < insertedByIdx.count ? insertedByIdx[insertCursor] : nil
+            let privSource = inserted ?? privateKeyDictForMeta ?? [:]
+            PTPlayChainSecureEnclaveRegistry.setPersistedAttributes(
+                buildPersistedAttributesMetadata(from: privSource, permanentFallback: true),
+                for: generatedPrivateKey
+            )
+        } else {
+            var privMeta = [String: Any]()
+            copyPersistedKeyAttributes(from: parameters, subAttrs: rawPrivateKeyAttrs, into: &privMeta)
+            mergeGeneratedKeyMetadata(from: generatedPrivateKey, into: &privMeta)
+            PTPlayChainSecureEnclaveRegistry.setPersistedAttributes(
+                buildPersistedAttributesMetadata(from: privMeta, permanentFallback: false),
+                for: generatedPrivateKey
+            )
         }
         if isSecureEnclave, let newPrivateKey {
             PTPlayChainSecureEnclaveRegistry.markSecureEnclaveKey(newPrivateKey)
@@ -631,6 +688,7 @@ extension PlayKeychain {
         var keyQuery: [String: Any] = [
             kSecClass as String: kSecClassKey,
             kSecAttrKeyClass as String: kSecAttrKeyClassPrivate,
+            kSecAttrSynchronizable as String: kSecAttrSynchronizableAny,
             kSecMatchLimit as String: kSecMatchLimitOne
         ]
         if let appLabel = dict[kSecAttrApplicationLabel] ?? dict[kSecAttrPublicKeyHash] {
@@ -659,8 +717,8 @@ extension PlayKeychain {
         if effectiveClass == (kSecClassIdentity as String) {
             return makeSecIdentity(from: item) ?? (item[kSecValueRef] as CFTypeRef?)
         }
-        if let val = item[kSecValueRef] ?? item[kSecValuePersistentRef] ?? item[kSecValueData] {
-            return val as CFTypeRef
+        if isPasswordClass(effectiveClass) {
+            return nil
         }
         return nil
     }
@@ -668,21 +726,50 @@ extension PlayKeychain {
     // SecItemCopyMatching(CFDictionaryRef query, CFTypeRef *result)
     @objc static public func copyMatching(_ query: NSDictionary,
                                           result: UnsafeMutableRawPointer?) -> OSStatus {
-        let (queryStatus, matchedDicts) = playChainDB.queryWithStatus(query)
-        guard queryStatus == errSecSuccess else {
-            debugLogger("Keychain query failed with status \(queryStatus)")
-            return queryStatus
+        let authPolicyRes = PlayKeychainDB.resolveAuthInteractionPolicy(from: query)
+        guard authPolicyRes.status == errSecSuccess else {
+            return authPolicyRes.status
         }
-        guard let keychainDicts = matchedDicts,
-              let keychainDict = keychainDicts.first else {
-            debugLogger("Keychain item not found in db")
-            return errSecItemNotFound
-        }
+        let authPolicy = authPolicyRes.policy
 
         let wantsAttributes = flag(query, kSecReturnAttributes)
         let wantsData = flag(query, kSecReturnData)
         let wantsRef = flag(query, kSecReturnRef)
         let wantsPersistentRef = flag(query, kSecReturnPersistentRef)
+
+        if wantsRef, isPasswordClass(query[kSecClass as String] as? String) {
+            return errSecParam
+        }
+
+        let skipAuthSQL = (authPolicy == .skip && (wantsData || wantsRef))
+        let (queryStatus, rawMatchedDicts) = playChainDB.queryWithStatus(query, skipAuthRequired: skipAuthSQL)
+        guard queryStatus == errSecSuccess else {
+            debugLogger("Keychain query failed with status \(queryStatus)")
+            return queryStatus
+        }
+        guard var keychainDicts = rawMatchedDicts, !keychainDicts.isEmpty else {
+            debugLogger("Keychain item not found in db")
+            return errSecItemNotFound
+        }
+
+        if wantsRef, keychainDicts.contains(where: { isPasswordClass($0[kSecClass as String] as? String) }) {
+            return errSecParam
+        }
+
+        if wantsData || wantsRef {
+            if authPolicy == .fail, keychainDicts.contains(where: { PlayKeychainDB.itemRequiresAuth($0) }) {
+                return errSecInteractionNotAllowed
+            }
+            if authPolicy == .skip {
+                keychainDicts.removeAll(where: { PlayKeychainDB.itemRequiresAuth($0) })
+                if keychainDicts.isEmpty {
+                    return errSecItemNotFound
+                }
+            }
+        }
+        guard let keychainDict = keychainDicts.first else {
+            return errSecItemNotFound
+        }
 
         let matchLimit = query[kSecMatchLimit]
         let wantsMultiple = (matchLimit as? String == kSecMatchLimitAll as String) ||

@@ -434,10 +434,33 @@ public enum PTWindowGeometryMath {
             }
         }
 
+        private static let gpuFamilyProfiles: [(
+            model: String,
+            isIPad: Bool,
+            minIOSMajor: Int,
+            maxIOSMajor: Int,
+            maxAppleGPUFamily: Int32
+        )] = [
+            ("iPad6,7", true, 9, 16, 1003),
+            ("iPad8,6", true, 12, 18, 1005),
+            ("iPad13,8", true, 14, 99, 1007),
+            ("iPad14,5", true, 16, 99, 1008),
+            ("iPad16,6", true, 17, 99, 1009),
+            ("iPad17,3", true, 26, 99, 1010),
+            ("iPhone12,5", false, 13, 99, 1006),
+            ("iPhone13,4", false, 14, 99, 1007),
+            ("iPhone14,3", false, 15, 99, 1008),
+            ("iPhone15,3", false, 16, 99, 1008),
+            ("iPhone16,2", false, 17, 99, 1009),
+            ("iPhone17,2", false, 18, 99, 1009),
+            ("iPhone18,2", false, 26, 99, 1010)
+        ]
+
         public static func effectiveModel(
             for rawModel: String,
             normalizedReportedIOSVersion: String,
-            hostIOSMajor: Int? = nil
+            hostIOSMajor: Int? = nil,
+            hostAppleGPUFamily: Int32? = nil
         ) -> String {
             let trimmed = rawModel.trimmingCharacters(in: .whitespacesAndNewlines)
             let base = trimmed.isEmpty ? "iPad13,8" : trimmed
@@ -445,14 +468,35 @@ public enum PTWindowGeometryMath {
                 forNormalizedReportedIOSVersion: normalizedReportedIOSVersion,
                 hostIOSMajor: hostIOSMajor
             )
+            let iosCoerced: String
             if targetMajor <= 0 {
-                return base
+                iosCoerced = base
+            } else {
+                iosCoerced = ReportedIOSVersionMode.effectiveDeviceModel(
+                    base,
+                    for: ReportedIOSVersionMode(rawSetting: normalizedReportedIOSVersion),
+                    hostIOSMajor: targetMajor
+                )
             }
-            return ReportedIOSVersionMode.effectiveDeviceModel(
-                base,
-                for: ReportedIOSVersionMode(rawSetting: normalizedReportedIOSVersion),
-                hostIOSMajor: targetMajor
-            )
+            guard let hostFam = hostAppleGPUFamily,
+                  hostFam > 0,
+                  let cur = gpuFamilyProfiles.first(where: { $0.model == iosCoerced }),
+                  cur.maxAppleGPUFamily > hostFam else {
+                return iosCoerced
+            }
+            let matching = gpuFamilyProfiles.filter {
+                $0.isIPad == cur.isIPad &&
+                $0.maxAppleGPUFamily <= hostFam &&
+                (targetMajor <= 0 || (targetMajor >= $0.minIOSMajor && targetMajor <= $0.maxIOSMajor))
+            }
+            let fallback = gpuFamilyProfiles.filter { $0.isIPad == cur.isIPad && $0.maxAppleGPUFamily <= hostFam }
+            let chosen = (matching.isEmpty ? fallback : matching).max { lhs, rhs in
+                if lhs.maxAppleGPUFamily != rhs.maxAppleGPUFamily {
+                    return lhs.maxAppleGPUFamily < rhs.maxAppleGPUFamily
+                }
+                return lhs.minIOSMajor < rhs.minIOSMajor
+            }
+            return chosen?.model ?? iosCoerced
         }
 
         public static func resolve(forModel rawModel: String) -> StrictDeviceDisplaySpec {

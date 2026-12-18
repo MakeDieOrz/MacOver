@@ -8,6 +8,7 @@
 #include "PTTelemetryShm.h"
 #include "PTDebugTrace.h"
 
+#include <dispatch/dispatch.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -37,8 +38,11 @@ static _Atomic uint32_t s_sysctl_mib_hits[PT_TELEMETRY_SYSCTL_TABLE_CAP];
 static _Atomic(pt_telemetry_shm_v1_t *) s_shm_base = NULL;
 static _Atomic bool s_shm_inited = false;
 static _Atomic bool s_flush_busy = false;
+static _Atomic bool s_telemetry_dirty = false;
 static _Atomic uint64_t s_last_flush_ns = 0ULL;
 static _Atomic uint64_t s_last_rate_calc_ns = 0ULL;
+static dispatch_queue_t s_telemetry_timer_queue = NULL;
+static dispatch_source_t s_telemetry_timer = NULL;
 
 static _Atomic uint32_t s_flags = 0U;
 static _Atomic uint64_t s_start_ns = 0ULL;
@@ -238,6 +242,15 @@ static void pt_append_ring_event_locked(pt_telemetry_shm_v1_t *shm, uint32_t kin
     ev->_pad = 0U;
     ev->detail_u64 = detail_u64;
     shm->event_head = next_head;
+}
+
+static void pt_telemetry_flush_internal(uint64_t now_ns, bool force);
+
+static void pt_telemetry_timer_tick(void *ctx) {
+    (void)ctx;
+    if (atomic_exchange_explicit(&s_telemetry_dirty, false, memory_order_acq_rel)) {
+        pt_telemetry_flush_internal(pt_continuous_ns_now(), true);
+    }
 }
 
 static void pt_telemetry_flush_internal(uint64_t now_ns, bool force) {
@@ -453,6 +466,18 @@ __attribute__((visibility("hidden"))) void pt_telemetry_shm_init(const char *bun
 
     if (mapped_ok) {
         pt_telemetry_flush_internal(now_ns, true);
+        s_telemetry_timer_queue = dispatch_queue_create(
+            NULL, dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+        if (s_telemetry_timer_queue != NULL) {
+            dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, s_telemetry_timer_queue);
+            if (timer != NULL) {
+                s_telemetry_timer = timer;
+                dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 500000000LL), 500000000ULL,
+                                          50000000ULL);
+                dispatch_source_set_event_handler_f(timer, pt_telemetry_timer_tick);
+                dispatch_resume(timer);
+            }
+        }
         PT_DEBUG_TRACE("telemetry", "initialized stealth shm page=%p flags=0x%x",
                        (void *)atomic_load_explicit(&s_shm_base, memory_order_relaxed),
                        atomic_load_explicit(&s_flags, memory_order_relaxed));
@@ -553,10 +578,7 @@ pt_telemetry_record_frame_present(uint64_t now_continuous_ns, uint32_t drawable_
         }
     }
 
-    uint64_t prev_flush = atomic_load_explicit(&s_last_flush_ns, memory_order_relaxed);
-    if (prev_flush == 0ULL || (now_ns > prev_flush && (now_ns - prev_flush) >= 1000000000ULL)) {
-        pt_telemetry_flush_internal(now_ns, false);
-    }
+    atomic_store_explicit(&s_telemetry_dirty, true, memory_order_release);
 }
 
 __attribute__((visibility("hidden"))) void pt_telemetry_record_gpu_pass_us(uint32_t gpu_us, uint32_t kernel_us) {
@@ -684,11 +706,7 @@ pt_telemetry_record_net_flow(const char *host, uint16_t port, const char *path, 
     atomic_store_explicit(&s_net_flow_dirty, true, memory_order_release);
     os_unfair_lock_unlock(&s_net_flow_lock);
 
-    uint64_t now_ns = pt_continuous_ns_now();
-    uint64_t prev_flush = atomic_load_explicit(&s_last_flush_ns, memory_order_relaxed);
-    if (prev_flush == 0ULL || (now_ns > prev_flush && (now_ns - prev_flush) >= 150000000ULL)) {
-        pt_telemetry_flush_internal(now_ns, true);
-    }
+    atomic_store_explicit(&s_telemetry_dirty, true, memory_order_release);
 }
 
 __attribute__((visibility("hidden"))) void pt_telemetry_record_bridge_state(bool connected, bool increment_rpc) {
@@ -699,20 +717,22 @@ __attribute__((visibility("hidden"))) void pt_telemetry_record_bridge_state(bool
 }
 
 __attribute__((visibility("hidden"))) void pt_telemetry_maybe_flush_on_hit(void) {
-    if (atomic_load_explicit(&s_shm_base, memory_order_relaxed) == NULL) {
-        return;
+    if (atomic_load_explicit(&s_shm_base, memory_order_relaxed) != NULL) {
+        atomic_store_explicit(&s_telemetry_dirty, true, memory_order_release);
     }
-    uint64_t now_ns = pt_continuous_ns_now();
-    pt_telemetry_flush_internal(now_ns, false);
 }
 
 __attribute__((visibility("hidden"))) void pt_telemetry_flush_now(void) {
     if (atomic_load_explicit(&s_shm_base, memory_order_relaxed) == NULL) {
         return;
     }
+    atomic_store_explicit(&s_telemetry_dirty, false, memory_order_release);
     pt_telemetry_flush_internal(pt_continuous_ns_now(), true);
 }
 
 __attribute__((destructor)) static void pt_telemetry_shm_destructor(void) {
+    if (s_telemetry_timer != NULL) {
+        dispatch_source_cancel(s_telemetry_timer);
+    }
     pt_telemetry_flush_now();
 }

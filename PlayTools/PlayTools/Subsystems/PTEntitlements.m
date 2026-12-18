@@ -110,7 +110,7 @@ static BOOL pt_is_hidden_entitlement_key(NSString *key) {
 #define PT_CS_DESKTOP_CLEAR_MASK (PT_CS_ADHOC | PT_CS_GET_TASK_ALLOW | PT_CS_RUNTIME | PT_CS_LINKER_SIGNED)
 #define PT_ERR_SEC_CS_NO_SUCH_CODE ((OSStatus)-67068)
 
-static BOOL pt_get_or_compute_spoofed_primary_cdhash(uint8_t out_hash[20]);
+static BOOL pt_get_or_compute_spoofed_primary_cdhash(uint8_t out_hash[20], NSData **out_cd_data);
 
 static BOOL pt_is_valid_apple_team_id_str(const char *s, size_t len) {
     if (s == NULL || len != 10) {
@@ -708,9 +708,15 @@ static CFStringRef pt_SecTaskCopySigningIdentifier(SecTaskRef task, CFErrorRef *
     return ident;
 }
 
-static BOOL pt_static_code_is_hidden(SecStaticCodeRef staticCode, const void *caller, BOOL *out_in_app_bundle) {
+static BOOL pt_static_code_is_hidden(SecStaticCodeRef staticCode,
+                                      const void *caller,
+                                      BOOL *out_in_app_bundle,
+                                      BOOL *out_is_main_app) {
     if (out_in_app_bundle != NULL) {
         *out_in_app_bundle = NO;
+    }
+    if (out_is_main_app != NULL) {
+        *out_is_main_app = NO;
     }
     if (staticCode == NULL) {
         return NO;
@@ -727,12 +733,29 @@ static BOOL pt_static_code_is_hidden(SecStaticCodeRef staticCode, const void *ca
         const char *virt = pt_virtualize_path_for_app(path, vbuf, sizeof(vbuf), YES);
         const char *check_path = (virt != NULL) ? virt : path;
         hidden = (pt_is_hidden_path(check_path, caller) || pt_is_hidden_dyld_image_name(check_path));
-        if (out_in_app_bundle != NULL && !hidden) {
+        if (!hidden) {
             pt_ensure_bundle_path_map();
             if (s_real_app_bundle_len > 0 &&
                 strncmp(path, s_real_app_bundle_dir, s_real_app_bundle_len) == 0 &&
                 (path[s_real_app_bundle_len] == '/' || path[s_real_app_bundle_len] == '\0')) {
-                *out_in_app_bundle = YES;
+                if (out_in_app_bundle != NULL) {
+                    *out_in_app_bundle = YES;
+                }
+                if (out_is_main_app != NULL) {
+                    BOOL isMain = (path[s_real_app_bundle_len] == '\0');
+                    if (!isMain) {
+                        NSString *execPath = [[NSBundle mainBundle] executablePath];
+                        const char *execCStr = execPath.fileSystemRepresentation;
+                        if (execCStr != NULL && execCStr[0] != '\0') {
+                            char execReal[PATH_MAX];
+                            char pathReal[PATH_MAX];
+                            const char *eCmp = realpath(execCStr, execReal) ? execReal : execCStr;
+                            const char *pCmp = realpath(path, pathReal) ? pathReal : path;
+                            isMain = (strcmp(pCmp, eCmp) == 0);
+                        }
+                    }
+                    *out_is_main_app = isMain;
+                }
             }
         }
     }
@@ -740,7 +763,10 @@ static BOOL pt_static_code_is_hidden(SecStaticCodeRef staticCode, const void *ca
     return hidden;
 }
 
-static BOOL pt_code_is_hidden(SecCodeRef code, const void *caller, BOOL *out_in_app_bundle) {
+static BOOL pt_code_is_hidden(SecCodeRef code,
+                              const void *caller,
+                              BOOL *out_in_app_bundle,
+                              BOOL *out_is_main_app) {
     if (code == NULL) {
         return NO;
     }
@@ -748,7 +774,7 @@ static BOOL pt_code_is_hidden(SecCodeRef code, const void *caller, BOOL *out_in_
     if (SecCodeCopyStaticCode(code, 0, &sc) != 0 || sc == NULL) {
         return NO;
     }
-    BOOL hidden = pt_static_code_is_hidden(sc, caller, out_in_app_bundle);
+    BOOL hidden = pt_static_code_is_hidden(sc, caller, out_in_app_bundle, out_is_main_app);
     CFRelease(sc);
     return hidden;
 }
@@ -774,11 +800,36 @@ static OSStatus pt_SecCodeCopyPath(SecStaticCodeRef staticCode, SecCSFlags flags
     return st;
 }
 
+static OSStatus pt_playchain_set_osstatus_error(CFErrorRef *error, OSStatus st, NSString *desc);
+static BOOL pt_get_or_compute_spoofed_primary_cdhash(uint8_t out_hash[20], NSData **out_cd_data);
+
+static void pt_filter_resource_directory_dict(NSMutableDictionary *resDict) {
+    if (![resDict isKindOfClass:[NSMutableDictionary class]]) {
+        return;
+    }
+    static NSString *const kFileTables[] = { @"files", @"files2" };
+    for (size_t i = 0; i < 2U; i++) {
+        NSDictionary *table = resDict[kFileTables[i]];
+        if (![table isKindOfClass:[NSDictionary class]]) {
+            continue;
+        }
+        NSMutableDictionary *filtered = [NSMutableDictionary dictionaryWithCapacity:table.count];
+        [table enumerateKeysAndObjectsUsingBlock:^(id key, id obj, BOOL *stop) {
+            (void)stop;
+            if ([key isKindOfClass:[NSString class]] && !pt_nsstr_has_host_brand((NSString *)key, NO)) {
+                filtered[key] = obj;
+            }
+        }];
+        resDict[kFileTables[i]] = [filtered copy];
+    }
+}
+
 static OSStatus pt_SecCodeCopySigningInformation(SecStaticCodeRef code, SecCSFlags flags, CFDictionaryRef *information) {
     const void *caller = __builtin_return_address(0);
     BOOL app_caller = (pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(caller));
     BOOL in_app_bundle = NO;
-    if (app_caller && pt_static_code_is_hidden(code, caller, &in_app_bundle)) {
+    BOOL is_main_app_code = NO;
+    if (app_caller && pt_static_code_is_hidden(code, caller, &in_app_bundle, &is_main_app_code)) {
         if (information != NULL) {
             *information = NULL;
         }
@@ -806,17 +857,22 @@ static OSStatus pt_SecCodeCopySigningInformation(SecStaticCodeRef code, SecCSFla
                     clean[@"info-plist"] = sanPlist;
                 }
             }
-            NSMutableDictionary *cleanEnt = pt_sanitize_entitlements_dict_mutable(clean[@"entitlements-dict"]);
-            if (cleanEnt != nil) {
-                clean[@"entitlements-dict"] = [cleanEnt copy];
-            }
-            if (in_app_bundle) {
-                NSDictionary *entForBlob = [clean[@"entitlements-dict"] isKindOfClass:[NSDictionary class]]
-                    ? clean[@"entitlements-dict"]
-                    : (((flags & 2U) != 0U || clean[@"entitlements"] != nil || clean[@"entitlements-DER"] != nil)
-                           ? pt_get_synthesized_app_entitlements_dict()
-                           : nil);
-                if (entForBlob != nil) {
+            NSDictionary *origEntDict = [clean[@"entitlements-dict"] isKindOfClass:[NSDictionary class]]
+                ? (NSDictionary *)clean[@"entitlements-dict"]
+                : nil;
+            NSMutableDictionary *cleanEnt = pt_sanitize_entitlements_dict_mutable(origEntDict);
+            NSDictionary *effectiveEnt = cleanEnt ?: origEntDict;
+            if (is_main_app_code) {
+                BOOL wantsEnt = ((flags & 2U) != 0U || effectiveEnt != nil ||
+                                 clean[@"entitlements"] != nil || clean[@"entitlements-DER"] != nil);
+                NSMutableDictionary *mergedEnt = wantsEnt
+                    ? [pt_get_synthesized_app_entitlements_dict() mutableCopy]
+                    : nil;
+                if (mergedEnt != nil) {
+                    if (effectiveEnt != nil) {
+                        [mergedEnt addEntriesFromDictionary:effectiveEnt];
+                    }
+                    NSDictionary *entForBlob = [mergedEnt copy];
                     clean[@"entitlements-dict"] = entForBlob;
                     NSData *xmlPayload = [NSPropertyListSerialization dataWithPropertyList:entForBlob
                                                                                     format:NSPropertyListXMLFormat_v1_0
@@ -837,10 +893,14 @@ static OSStatus pt_SecCodeCopySigningInformation(SecStaticCodeRef code, SecCSFla
                         [clean removeObjectForKey:@"entitlements-DER"];
                     }
                 } else {
+                    [clean removeObjectForKey:@"entitlements-dict"];
                     [clean removeObjectForKey:@"entitlements"];
                     [clean removeObjectForKey:@"entitlements-DER"];
                 }
             } else {
+                if (effectiveEnt != nil) {
+                    clean[@"entitlements-dict"] = [effectiveEnt copy];
+                }
                 [clean removeObjectForKey:@"entitlements"];
                 [clean removeObjectForKey:@"entitlements-DER"];
             }
@@ -858,27 +918,76 @@ static OSStatus pt_SecCodeCopySigningInformation(SecStaticCodeRef code, SecCSFla
                 s |= PT_CS_VALID;
                 clean[@"status"] = @(s);
             }
-            if (in_app_bundle && (clean[@"cdhash"] != nil || clean[@"cdhashes"] != nil)) {
-                uint8_t cdhash[20];
-                if (pt_get_or_compute_spoofed_primary_cdhash(cdhash)) {
-                    NSData *cdData = [NSData dataWithBytes:cdhash length:sizeof(cdhash)];
-                    if (clean[@"cdhash"] != nil) {
-                        clean[@"cdhash"] = cdData;
+            if (is_main_app_code) {
+                if (clean[@"cdhash"] != nil || clean[@"cdhashes"] != nil ||
+                    clean[@"unique"] != nil || clean[@"CodeDirectory"] != nil) {
+                    uint8_t cdhash[20];
+                    NSData *spoofedCD = nil;
+                    if (pt_get_or_compute_spoofed_primary_cdhash(cdhash, &spoofedCD)) {
+                        NSData *cdData = [NSData dataWithBytes:cdhash length:sizeof(cdhash)];
+                        if (clean[@"cdhash"] != nil) {
+                            clean[@"cdhash"] = cdData;
+                        }
+                        if (clean[@"unique"] != nil) {
+                            clean[@"unique"] = cdData;
+                        }
+                        if (clean[@"cdhashes"] != nil) {
+                            clean[@"cdhashes"] = @[ cdData ];
+                        }
+                        if (clean[@"CodeDirectory"] != nil && spoofedCD != nil) {
+                            clean[@"CodeDirectory"] = spoofedCD;
+                        }
                     }
-                    if (clean[@"cdhashes"] != nil) {
-                        clean[@"cdhashes"] = @[ cdData ];
+                }
+                [clean removeObjectForKey:@"cdhashes-full"];
+                if (clean[@"ValidationCategory"] != nil) {
+                    if (pt_is_compat13_7_active()) {
+                        [clean removeObjectForKey:@"ValidationCategory"];
+                    } else {
+                        clean[@"ValidationCategory"] = @(PT_CS_VALIDATION_CATEGORY_APPSTORE);
                     }
+                }
+            }
+            if (in_app_bundle) {
+                id diskRep = clean[@"DiskRepInfo"];
+                if ([diskRep isKindOfClass:[NSDictionary class]]) {
+                    NSMutableDictionary *sanRep = [(NSDictionary *)diskRep mutableCopy];
+                    id verPlat = sanRep[@"VersionPlatform"];
+                    if ([verPlat isKindOfClass:[NSNumber class]] && [(NSNumber *)verPlat intValue] != 2) {
+                        sanRep[@"VersionPlatform"] = @(2);
+                    }
+                    clean[@"DiskRepInfo"] = [sanRep copy];
+                }
+                id resDir = clean[@"ResourceDirectory"];
+                if ([resDir isKindOfClass:[NSDictionary class]]) {
+                    NSMutableDictionary *sanRes = [(NSDictionary *)resDir mutableCopy];
+                    pt_filter_resource_directory_dict(sanRes);
+                    clean[@"ResourceDirectory"] = [sanRes copy];
                 }
             }
             id platObj = clean[@"platform-identifier"];
             if ([platObj isKindOfClass:[NSNumber class]] && [(NSNumber *)platObj intValue] > 0) {
                 clean[@"platform-identifier"] = @(2);
             }
-            if (pt_nsstr_has_host_brand(clean[@"identifier"], YES)) {
-                NSString *mainBid = [[NSBundle mainBundle] bundleIdentifier];
-                if (mainBid.length > 0 && !pt_nsstr_has_host_brand(mainBid, NO)) {
-                    clean[@"identifier"] = mainBid;
+            NSString *mainBid = [[NSBundle mainBundle] bundleIdentifier];
+            NSString *effectiveBid = (mainBid.length > 0 && !pt_nsstr_has_host_brand(mainBid, NO)) ? mainBid : nil;
+            if (in_app_bundle) {
+                id curId = clean[@"identifier"];
+                if (effectiveBid != nil &&
+                    (curId == nil ||
+                     ![curId isKindOfClass:[NSString class]] ||
+                     [(NSString *)curId length] == 0 ||
+                     pt_nsstr_has_host_brand(curId, YES))) {
+                    clean[@"identifier"] = effectiveBid;
                 }
+                id reqObj = clean[@"requirements"];
+                if (effectiveBid != nil &&
+                    [reqObj isKindOfClass:[NSString class]] &&
+                    [(NSString *)reqObj rangeOfString:@"cdhash H\""].location != NSNotFound) {
+                    clean[@"requirements"] = [NSString stringWithFormat:@"identifier \"%@\"", effectiveBid];
+                }
+            } else if (effectiveBid != nil && pt_nsstr_has_host_brand(clean[@"identifier"], YES)) {
+                clean[@"identifier"] = effectiveBid;
             }
             {
                 const char *team = pt_get_effective_team_id_cstr();
@@ -886,9 +995,10 @@ static OSStatus pt_SecCodeCopySigningInformation(SecStaticCodeRef code, SecCSFla
                     NSString *teamStr = [NSString stringWithUTF8String:team];
                     id curTeam = clean[@"teamid"];
                     if (in_app_bundle ||
-                        curTeam == nil ||
-                        ![curTeam isKindOfClass:[NSString class]] ||
-                        [(NSString *)curTeam length] == 0) {
+                        (curTeam != nil &&
+                         [curTeam isKindOfClass:[NSString class]] &&
+                         ([(NSString *)curTeam isEqualToString:@"FAKETEAMID"] ||
+                          pt_nsstr_has_host_brand(curTeam, YES)))) {
                         clean[@"teamid"] = teamStr;
                     }
                 }
@@ -947,8 +1057,8 @@ static OSStatus pt_sec_check_validity_impl(BOOL is_static,
     BOOL app_caller = (pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(caller));
     BOOL in_app_bundle = NO;
     BOOL hidden = app_caller && (is_static
-        ? pt_static_code_is_hidden((SecStaticCodeRef)code, caller, &in_app_bundle)
-        : pt_code_is_hidden((SecCodeRef)code, caller, &in_app_bundle));
+        ? pt_static_code_is_hidden((SecStaticCodeRef)code, caller, &in_app_bundle, NULL)
+        : pt_code_is_hidden((SecCodeRef)code, caller, &in_app_bundle, NULL));
     if (app_caller && hidden) {
         if (errors != NULL) {
             *errors = NULL;
@@ -997,6 +1107,7 @@ extern int csops_audittoken(pid_t pid, unsigned int ops, void *useraddr, size_t 
 
 static os_unfair_lock s_spoofed_cdhash_lock = OS_UNFAIR_LOCK_INIT;
 static uint8_t s_spoofed_primary_cdhash[20];
+static NSData *s_spoofed_primary_cd_data = nil;
 static BOOL s_spoofed_primary_cdhash_valid = NO;
 static BOOL s_spoofed_primary_cdhash_compat13 = NO;
 
@@ -1016,8 +1127,10 @@ static void pt_store_spoofed_primary_cdhash(const uint8_t *cd_bytes, size_t cd_l
         CC_SHA256(cd_bytes, (CC_LONG)cd_len, full);
         memcpy(out20, full, sizeof(out20));
     }
+    NSData *cdCopy = [NSData dataWithBytes:cd_bytes length:cd_len];
     os_unfair_lock_lock(&s_spoofed_cdhash_lock);
     memcpy(s_spoofed_primary_cdhash, out20, sizeof(out20));
+    s_spoofed_primary_cd_data = cdCopy;
     s_spoofed_primary_cdhash_compat13 = compat13;
     s_spoofed_primary_cdhash_valid = YES;
     os_unfair_lock_unlock(&s_spoofed_cdhash_lock);
@@ -1029,7 +1142,7 @@ static int pt_handle_spoofed_csops_blob(pid_t pid,
                                         BOOL use_audittoken,
                                         audit_token_t *token);
 
-static BOOL pt_get_or_compute_spoofed_primary_cdhash(uint8_t out_hash[20]) {
+static BOOL pt_get_or_compute_spoofed_primary_cdhash(uint8_t out_hash[20], NSData **out_cd_data) {
     if (out_hash == NULL) {
         return NO;
     }
@@ -1037,6 +1150,9 @@ static BOOL pt_get_or_compute_spoofed_primary_cdhash(uint8_t out_hash[20]) {
     os_unfair_lock_lock(&s_spoofed_cdhash_lock);
     if (s_spoofed_primary_cdhash_valid && s_spoofed_primary_cdhash_compat13 == compat13) {
         memcpy(out_hash, s_spoofed_primary_cdhash, 20U);
+        if (out_cd_data != NULL) {
+            *out_cd_data = s_spoofed_primary_cd_data;
+        }
         os_unfair_lock_unlock(&s_spoofed_cdhash_lock);
         return YES;
     }
@@ -1051,6 +1167,9 @@ static BOOL pt_get_or_compute_spoofed_primary_cdhash(uint8_t out_hash[20]) {
     BOOL ok = (s_spoofed_primary_cdhash_valid && s_spoofed_primary_cdhash_compat13 == compat13);
     if (ok) {
         memcpy(out_hash, s_spoofed_primary_cdhash, 20U);
+        if (out_cd_data != NULL) {
+            *out_cd_data = s_spoofed_primary_cd_data;
+        }
     }
     os_unfair_lock_unlock(&s_spoofed_cdhash_lock);
     return ok;
@@ -1107,6 +1226,10 @@ static void pt_sb_append_data_slot(pt_sb_slot_t *slots,
     (*out_count)++;
 }
 
+static os_unfair_lock s_spoofed_superblob_lock = OS_UNFAIR_LOCK_INIT;
+static NSData *s_cached_spoofed_superblob = nil;
+static BOOL s_cached_spoofed_superblob_compat13 = NO;
+
 static int pt_build_spoofed_csops_blob_opts(pid_t pid,
                                             void *useraddr,
                                             size_t usersize,
@@ -1115,13 +1238,33 @@ static int pt_build_spoofed_csops_blob_opts(pid_t pid,
                                             BOOL allow_team_grow,
                                             BOOL allow_der_override,
                                             BOOL keep_optional_slots) {
-    if (usersize > 0 && useraddr == NULL) {
+    if (usersize > 0 && (useraddr == NULL || !pt_is_valid_user_pointer(useraddr))) {
         errno = EFAULT;
         return -1;
     }
     if (usersize < 8U) {
         errno = ERANGE;
         return -1;
+    }
+    BOOL can_cache = (!use_audittoken && allow_team_grow && allow_der_override && keep_optional_slots &&
+                      (pid == 0 || pid == getpid()));
+    BOOL compat13 = pt_is_compat13_7_active();
+    if (can_cache) {
+        os_unfair_lock_lock(&s_spoofed_superblob_lock);
+        NSData *cached = (s_cached_spoofed_superblob_compat13 == compat13) ? s_cached_spoofed_superblob : nil;
+        os_unfair_lock_unlock(&s_spoofed_superblob_lock);
+        if (cached != nil && cached.length >= 12U) {
+            if (usersize < cached.length) {
+                uint8_t hdr[8];
+                pt_write_be32(hdr, PT_CSMAGIC_EMBEDDED_SIGNATURE);
+                pt_write_be32(hdr + 4U, (uint32_t)cached.length);
+                memcpy(useraddr, hdr, sizeof(hdr));
+                errno = ERANGE;
+                return -1;
+            }
+            memcpy(useraddr, cached.bytes, cached.length);
+            return 0;
+        }
     }
     int saved_errno = errno;
     uint32_t probe[2] = {0, 0};
@@ -1178,7 +1321,6 @@ static int pt_build_spoofed_csops_blob_opts(pid_t pid,
         }
     }
 
-    BOOL compat13 = pt_is_compat13_7_active();
     BOOL allow_der_slot = (allow_der_override && !compat13 && max_cd_special_slots >= PT_CSSLOT_DER_ENTITLEMENTS);
     NSData *xmlData = pt_get_synthesized_entitlements_xml_data();
     NSData *derData = allow_der_slot ? pt_get_synthesized_entitlements_der_data() : nil;
@@ -1305,6 +1447,47 @@ static int pt_build_spoofed_csops_blob_opts(pid_t pid,
         goto cleanup;
     }
     size_t out_total = header_len + payload_total;
+    if (can_cache) {
+        NSMutableData *builtBlob = [NSMutableData dataWithLength:out_total];
+        if (builtBlob == nil) {
+            out_errno = ENOMEM;
+            goto cleanup;
+        }
+        uint8_t *bdst = (uint8_t *)builtBlob.mutableBytes;
+        pt_write_be32(bdst, PT_CSMAGIC_EMBEDDED_SIGNATURE);
+        pt_write_be32(bdst + 4U, (uint32_t)out_total);
+        pt_write_be32(bdst + 8U, out_count);
+        size_t cur_off = header_len;
+        for (uint32_t i = 0; i < out_count; i++) {
+            pt_write_be32(bdst + 12U + i * 8U, slots[i].type);
+            pt_write_be32(bdst + 16U + i * 8U, (uint32_t)cur_off);
+            if (slots[i].magic_override != 0U) {
+                size_t full_sz = 8U + slots[i].len;
+                pt_write_be32(bdst + cur_off, slots[i].magic_override);
+                pt_write_be32(bdst + cur_off + 4U, (uint32_t)full_sz);
+                memcpy(bdst + cur_off + 8U, slots[i].bytes, slots[i].len);
+                cur_off += full_sz;
+            } else {
+                memcpy(bdst + cur_off, slots[i].bytes, slots[i].len);
+                cur_off += slots[i].len;
+            }
+        }
+        NSData *frozen = [builtBlob copy];
+        os_unfair_lock_lock(&s_spoofed_superblob_lock);
+        s_cached_spoofed_superblob = frozen;
+        s_cached_spoofed_superblob_compat13 = compat13;
+        os_unfair_lock_unlock(&s_spoofed_superblob_lock);
+
+        if (usersize < out_total) {
+            memcpy(useraddr, bdst, 8U);
+            out_errno = ERANGE;
+            goto cleanup;
+        }
+        memcpy(useraddr, bdst, out_total);
+        ret = 0;
+        goto cleanup;
+    }
+
     uint8_t *dst = (uint8_t *)useraddr;
     pt_write_be32(dst, PT_CSMAGIC_EMBEDDED_SIGNATURE);
     pt_write_be32(dst + 4U, (uint32_t)out_total);
@@ -1575,7 +1758,7 @@ static int pt_handle_spoofed_csops_query(pid_t pid,
             return -1;
         }
         uint8_t cdhash[20];
-        if (pt_get_or_compute_spoofed_primary_cdhash(cdhash)) {
+        if (pt_get_or_compute_spoofed_primary_cdhash(cdhash, NULL)) {
             memcpy(useraddr, cdhash, sizeof(cdhash));
             return 0;
         }
@@ -1658,6 +1841,10 @@ static int pt_csops_common_with_caller(pid_t pid,
                                        BOOL use_audittoken,
                                        audit_token_t *token,
                                        const void *caller) {
+    if (use_audittoken && (token == NULL || !pt_is_valid_user_pointer(token))) {
+        errno = EFAULT;
+        return -1;
+    }
     if (atomic_load_explicit(&s_libsystem_ready, memory_order_acquire) &&
         pt_is_bypass_enabled() &&
         !pt_is_effective_system_or_playtools_caller(caller) &&
@@ -1668,13 +1855,16 @@ static int pt_csops_common_with_caller(pid_t pid,
             return handled;
         }
         int ret = pt_csops_call_raw(pid, ops, useraddr, usersize, use_audittoken, token);
-        if (ret == 0 && ops == PT_CS_OPS_STATUS && useraddr != NULL && usersize >= sizeof(uint32_t)) {
+        if (ret == 0 && ops == PT_CS_OPS_STATUS &&
+            useraddr != NULL && usersize >= sizeof(uint32_t) && pt_is_valid_user_pointer(useraddr)) {
             pt_shield_hit(PT_SHIELD_CSOPS_FLAGS_SPOOF);
-            uint32_t *flags = (uint32_t *)useraddr;
-            *flags &= ~PT_CS_DESKTOP_CLEAR_MASK;
-            *flags |= PT_CS_VALID;
+            uint32_t flags = 0;
+            memcpy(&flags, useraddr, sizeof(flags));
+            flags &= ~PT_CS_DESKTOP_CLEAR_MASK;
+            flags |= PT_CS_VALID;
+            memcpy(useraddr, &flags, sizeof(flags));
             if (!use_audittoken) {
-                PT_DEBUG_TRACE("entitlements", "spoofed csops status pid=%d flags=0x%x", pid, *flags);
+                PT_DEBUG_TRACE("entitlements", "spoofed csops status pid=%d flags=0x%x", pid, flags);
             }
         }
         return ret;
@@ -1889,14 +2079,23 @@ static OSStatus pt_validate_key_params_access_groups(CFDictionaryRef parametersR
     return errSecSuccess;
 }
 
+static NSString *pt_get_default_keychain_access_group(void) {
+    NSArray<NSString *> *allowed = pt_get_allowed_keychain_access_groups();
+    NSString *preferred = [PTPlayChainPolicyBridge defaultAccessGroupFromAllowedPatterns:allowed];
+    if (preferred.length > 0) {
+        return preferred;
+    }
+    return nil;
+}
+
 static void pt_playchain_ensure_default_agrp_scoped(void) {
     pt_enter_internal_scope();
     @try {
         static dispatch_once_t s_agrp_once;
         dispatch_once(&s_agrp_once, ^{
-            NSArray<NSString *> *allowed = pt_get_allowed_keychain_access_groups();
-            if (allowed.count > 0) {
-                [PlayKeychain setDefaultAccessGroup:allowed.firstObject];
+            NSString *defGroup = pt_get_default_keychain_access_group();
+            if (defGroup.length > 0) {
+                [PlayKeychain setDefaultAccessGroup:defGroup];
             }
         });
     } @finally {
@@ -2008,7 +2207,7 @@ static OSStatus pt_SecItemAdd(CFDictionaryRef attributes, CFTypeRef *result) {
                 return agrpStatus;
             }
             if (attrsDict[(__bridge id)kSecAttrAccessGroup] == nil) {
-                NSString *defGroup = pt_get_allowed_keychain_access_groups().firstObject;
+                NSString *defGroup = pt_get_default_keychain_access_group();
                 if (defGroup.length > 0) {
                     NSMutableDictionary *withAgrp = [attrsDict mutableCopy];
                     withAgrp[(__bridge id)kSecAttrAccessGroup] = defGroup;
@@ -2315,7 +2514,9 @@ static BOOL pt_mac_sandbox_operation_denied(const char *operation) {
 }
 
 static BOOL pt_sandbox_filter_str_denied(int filter, const char *sarg) {
-    if (sarg == NULL || (filter != 2 && filter != 3 && filter != 6 && filter != 9 && filter != 12)) {
+    if (sarg == NULL ||
+        !pt_is_valid_user_pointer(sarg) ||
+        (filter != 2 && filter != 3 && filter != 6 && filter != 9 && filter != 12)) {
         return NO;
     }
     return pt_cstr_has_host_brand_or_tool(sarg) ||
@@ -2329,7 +2530,7 @@ static BOOL pt_mac_sandbox_should_deny(const char *operation,
     if (pt_mac_sandbox_operation_denied(operation)) {
         return YES;
     }
-    int filter = (type & 0x0f);
+    int filter = (type & 0xff);
     if (filter == PT_SANDBOX_FILTER_PATH && arg0 != 0 && pt_is_valid_user_pointer((const void *)arg0)) {
         char vbuf[PATH_MAX];
         const char *resolved = (const char *)arg0;
@@ -2374,9 +2575,11 @@ static int pt_sandbox_call_orig(pt_sb_variant_t variant,
             return sandbox_check_by_audit_token(au, operation, type, arg);
         case PT_SB_UNIQUEID:
             if (arg_kind == 0) { return pt_orig_sandbox_check_by_uniqueid(pid, uniqueid, operation, type); }
+            if (arg_kind == 2) { return pt_orig_sandbox_check_by_uniqueid(pid, uniqueid, operation, type, (int)arg); }
             return pt_orig_sandbox_check_by_uniqueid(pid, uniqueid, operation, type, arg);
         case PT_SB_REF:
             if (arg_kind == 0) { return pt_orig_sandbox_check_by_reference(ref, operation, type); }
+            if (arg_kind == 2) { return pt_orig_sandbox_check_by_reference(ref, operation, type, (int)arg); }
             return pt_orig_sandbox_check_by_reference(ref, operation, type, arg);
     }
 }
@@ -2390,7 +2593,7 @@ static int pt_sandbox_check_common(pt_sb_variant_t variant,
                                    int type,
                                    va_list ap,
                                    const void *caller) {
-    int filter = (type & 0x0f);
+    int filter = (type & 0xff);
     BOOL bypass = pt_is_bypass_enabled();
     BOOL is_sys = pt_is_effective_system_or_playtools_caller(caller);
 
@@ -2403,6 +2606,9 @@ static int pt_sandbox_check_common(pt_sb_variant_t variant,
     }
 
     if (filter == PT_SANDBOX_FILTER_NONE) {
+        if (!is_sys && bypass && pt_mac_sandbox_operation_denied(operation)) {
+            return 1;
+        }
         int ret = pt_sandbox_call_orig(variant, pid, uniqueid, au, ref, operation, type, 0, 0);
         if (!is_sys && bypass && ret == 0 && (operation == NULL || pt_sb_is_fork_or_exec(operation))) {
             return 1;
@@ -2412,6 +2618,9 @@ static int pt_sandbox_check_common(pt_sb_variant_t variant,
 
     if (filter == PT_SANDBOX_FILTER_PATH) {
         const char *path = va_arg(ap, const char *);
+        if (!is_sys && bypass && pt_mac_sandbox_operation_denied(operation)) {
+            return 1;
+        }
         char vbuf[PATH_MAX];
         const char *resolved = path;
         int is_sys_flag = is_sys ? 1 : 0;
@@ -2423,19 +2632,13 @@ static int pt_sandbox_check_common(pt_sb_variant_t variant,
         return pt_sandbox_call_orig(variant, pid, uniqueid, au, ref, operation, type, 1, (uintptr_t)resolved);
     }
 
-    if (variant == PT_SB_PID || variant == PT_SB_AUDIT) {
-        if (filter == PT_SANDBOX_FILTER_DESCRIPTOR) {
-            int fd = va_arg(ap, int);
-            if (!is_sys && pt_fd_is_sensitive(fd, caller)) {
-                return 1;
-            }
-            return pt_sandbox_call_orig(variant, pid, uniqueid, au, ref, operation, type, 2, (uintptr_t)(intptr_t)fd);
-        }
-        uintptr_t arg1 = va_arg(ap, uintptr_t);
-        if (!is_sys && bypass && pt_sandbox_filter_str_denied(filter, (const char *)arg1)) {
+    if (filter == PT_SANDBOX_FILTER_DESCRIPTOR) {
+        int fd = va_arg(ap, int);
+        if (!is_sys && bypass &&
+            (pt_mac_sandbox_operation_denied(operation) || pt_fd_is_sensitive(fd, caller))) {
             return 1;
         }
-        return pt_sandbox_call_orig(variant, pid, uniqueid, au, ref, operation, type, 1, arg1);
+        return pt_sandbox_call_orig(variant, pid, uniqueid, au, ref, operation, type, 2, (uintptr_t)(intptr_t)fd);
     }
 
     uintptr_t arg1 = va_arg(ap, uintptr_t);
@@ -2611,7 +2814,7 @@ int pt_mac_syscall_with_caller(const char *policy, int call, void *arg, const vo
             }
             return 0;
         }
-        if ((filter_type_i & 0x0f) == PT_SANDBOX_FILTER_PATH &&
+        if ((filter_type_i & 0xff) == PT_SANDBOX_FILTER_PATH &&
             sb_check_req.arg0 != 0 &&
             pt_is_valid_user_pointer((const void *)(uintptr_t)sb_check_req.arg0)) {
             char vbuf[PATH_MAX];
@@ -2642,27 +2845,45 @@ int pt_mac_syscall_with_caller(const char *policy, int call, void *arg, const vo
             errno = EPERM;
             return -1;
         }
+        if (sb_bulk.count > 65536U) {
+            if (out_handled != NULL) { *out_handled = YES; }
+            errno = EINVAL;
+            return -1;
+        }
         if (pt_mac_sandbox_operation_denied(sb_bulk.operation) &&
             sb_bulk.results != NULL &&
-            pt_is_valid_user_pointer(sb_bulk.results) &&
-            sb_bulk.count <= 4096U) {
+            pt_is_valid_user_pointer(sb_bulk.results)) {
             if (out_handled != NULL) { *out_handled = YES; }
             memset(sb_bulk.results, 1, (size_t)sb_bulk.count);
             return 0;
         }
         if (sb_bulk.count > 0 &&
-            sb_bulk.count <= 4096U &&
             sb_bulk.paths != NULL &&
             pt_is_valid_user_pointer(sb_bulk.paths)) {
-            pt_sb_bulk_bufs_t bufs;
-            if (pt_sandbox_bulk_prepare(sb_bulk.paths, (size_t)sb_bulk.count, caller, &bufs)) {
+            if (out_handled != NULL) { *out_handled = YES; }
+            size_t total = (size_t)sb_bulk.count;
+            for (size_t off = 0; off < total; ) {
+                size_t chunk = total - off;
+                if (chunk > 4096U) {
+                    chunk = 4096U;
+                }
+                pt_sb_bulk_bufs_t bufs;
+                if (!pt_sandbox_bulk_prepare(sb_bulk.paths + off, chunk, caller, &bufs)) {
+                    errno = ENOMEM;
+                    return -1;
+                }
                 __typeof__(sb_bulk) sb_bulk_copy = sb_bulk;
+                sb_bulk_copy.count = (uint64_t)chunk;
                 sb_bulk_copy.paths = bufs.rewritten;
-                if (out_handled != NULL) { *out_handled = YES; }
+                sb_bulk_copy.results = sb_bulk.results ? (sb_bulk.results + off) : NULL;
                 int ret = pt_orig_mac_syscall(policy, call, &sb_bulk_copy);
-                pt_sandbox_bulk_finish(&bufs, ret, sb_bulk.results);
-                return ret;
+                pt_sandbox_bulk_finish(&bufs, ret, sb_bulk_copy.results);
+                if (ret != 0) {
+                    return ret;
+                }
+                off += chunk;
             }
+            return 0;
         }
     }
     return 0;
@@ -2688,8 +2909,12 @@ static int pt_sandbox_check_bulk(const audit_token_t *au,
             return -1;
         }
     }
-    if (is_sys || !bypass || count == 0 || count > 4096U) {
+    if (is_sys || !bypass || count == 0) {
         return pt_orig_sandbox_check_bulk(au, operation, flags, count, paths, results);
+    }
+    if (count > 65536U) {
+        errno = EINVAL;
+        return -1;
     }
     if (pt_mac_sandbox_operation_denied(operation)) {
         if (results != NULL && pt_is_valid_user_pointer(results)) {
@@ -2698,14 +2923,28 @@ static int pt_sandbox_check_bulk(const audit_token_t *au,
         }
         return pt_orig_sandbox_check_bulk(au, operation, flags, count, paths, results);
     }
-    pt_sb_bulk_bufs_t bufs;
-    if (paths == NULL || !pt_is_valid_user_pointer(paths) ||
-        !pt_sandbox_bulk_prepare(paths, count, caller, &bufs)) {
+    if (paths == NULL || !pt_is_valid_user_pointer(paths)) {
         return pt_orig_sandbox_check_bulk(au, operation, flags, count, paths, results);
     }
-    int ret = pt_orig_sandbox_check_bulk(au, operation, flags, count, bufs.rewritten, results);
-    pt_sandbox_bulk_finish(&bufs, ret, results);
-    return ret;
+    for (uint32_t off = 0; off < count; ) {
+        uint32_t chunk = count - off;
+        if (chunk > 4096U) {
+            chunk = 4096U;
+        }
+        pt_sb_bulk_bufs_t bufs;
+        if (!pt_sandbox_bulk_prepare(paths + off, chunk, caller, &bufs)) {
+            errno = ENOMEM;
+            return -1;
+        }
+        uint8_t *chunk_results = (results != NULL) ? (results + off) : NULL;
+        int ret = pt_orig_sandbox_check_bulk(au, operation, flags, chunk, bufs.rewritten, chunk_results);
+        pt_sandbox_bulk_finish(&bufs, ret, chunk_results);
+        if (ret != 0) {
+            return ret;
+        }
+        off += chunk;
+    }
+    return 0;
 }
 
 static int pt_mac_syscall(const char *policy, int call, void *arg) {

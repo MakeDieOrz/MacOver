@@ -9,6 +9,7 @@
 #define PTSystemSpooferInternal_h
 
 #import "PTCommon.h"
+#include <mach/machine.h>
 #include <sys/event.h>
 #include <sys/resource.h>
 #include <time.h>
@@ -58,6 +59,8 @@ __attribute__((visibility("hidden"))) const char *pt_get_reported_ios_version_ov
 __attribute__((visibility("hidden"))) uint32_t pt_get_compat_version_clamp(void);
 __attribute__((visibility("hidden"))) BOOL pt_is_compat13_7_active(void);
 __attribute__((visibility("hidden"))) BOOL pt_is_availability_app_caller(const void *caller);
+__attribute__((visibility("hidden"))) BOOL pt_should_hide_sf_symbol_for_caller(const char *name, const void *caller);
+__attribute__((visibility("hidden"))) BOOL pt_is_processinfo_osver_app_caller(const void *caller);
 __attribute__((visibility("hidden"))) bool pt_availability_version_check(uint32_t count, const pt_dyld_build_version_t versions[]);
 __attribute__((visibility("hidden"))) int32_t pt_isPlatformVersionAtLeast(uint32_t platform, uint32_t major, uint32_t minor, uint32_t subminor);
 __attribute__((visibility("hidden"))) void pt_disable_reported_ios_override_for_safe_mode(void);
@@ -73,6 +76,8 @@ __attribute__((visibility("hidden"))) double pt_get_device_native_scale(void);
 __attribute__((visibility("hidden"))) uint32_t pt_get_device_native_width(void);
 __attribute__((visibility("hidden"))) uint32_t pt_get_device_native_height(void);
 __attribute__((visibility("hidden"))) uint32_t pt_get_device_max_fps(void);
+__attribute__((visibility("hidden"))) CGRect pt_get_effective_screen_bounds_for_spoofer(id screenOrNil);
+__attribute__((visibility("hidden"))) BOOL pt_get_effective_screen_portrait_pixels(int32_t *out_w, int32_t *out_h);
 
 // Internal helpers shared across PTSystemSpoofer translation units
 extern __attribute__((visibility("hidden"))) char s_real_kern_release[64];
@@ -96,6 +101,7 @@ __attribute__((visibility("hidden"))) BOOL pt_is_info_plist_dict(NSDictionary *d
 __attribute__((visibility("hidden"))) BOOL pt_info_dict_needs_sanitize(NSDictionary *dict);
 __attribute__((visibility("hidden"))) NSMutableDictionary *pt_build_sanitized_mutable_info_dict(NSDictionary *dict);
 __attribute__((visibility("hidden"))) NSDictionary *pt_build_sanitized_info_dict(NSDictionary *dict);
+__attribute__((visibility("hidden"))) NSDictionary *pt_sanitize_bundle_info_dict_cached(NSDictionary *rawDict, const void *caller);
 __attribute__((visibility("hidden"))) BOOL pt_is_system_version_plist_dict(NSDictionary *dict);
 __attribute__((visibility("hidden"))) BOOL pt_sanitize_ios_build_version_cstr(const char *build_cstr, const char *ios_ver_cstr, char *out_buf, size_t out_size);
 __attribute__((visibility("hidden"))) void pt_sanitize_system_version_dict(NSMutableDictionary *dict);
@@ -131,6 +137,8 @@ __attribute__((visibility("hidden"))) BOOL pt_is_hidden_bundle_id_cstr(const cha
 __attribute__((visibility("hidden"))) BOOL pt_is_hidden_macos_pref_key(const char *key);
 __attribute__((visibility("hidden"))) CFStringRef pt_rewrite_declared_app_group_pref_domain(CFStringRef applicationID) CF_RETURNS_RETAINED;
 __attribute__((visibility("hidden"))) CFStringRef pt_unmap_app_group_pref_domain_cstr(CFStringRef domain) CF_RETURNS_RETAINED;
+__attribute__((visibility("hidden"))) uint64_t pt_get_spoofed_mtl_registry_id(void);
+__attribute__((visibility("hidden"))) NSInteger pt_effective_display_max_fps(void);
 __attribute__((visibility("hidden"))) const char *pt_get_effective_gpu_gen_cstr(void);
 __attribute__((visibility("hidden"))) const char *pt_get_effective_gpu_arch_cstr(void);
 __attribute__((visibility("hidden"))) uint32_t pt_get_effective_gpu_cores(void);
@@ -140,12 +148,17 @@ __attribute__((visibility("hidden"))) BOOL pt_is_sanitized_mach_header_cow_range
 // Identity, proc/kevent & Mach VM / Syscall / MIG
 __attribute__((visibility("hidden"))) BOOL pt_is_desktop_supplemental_gid(gid_t g);
 __attribute__((visibility("hidden"))) gid_t pt_map_spoofed_gid(gid_t raw_gid);
+__attribute__((visibility("hidden"))) uid_t pt_map_spoofed_uid(uid_t raw_uid);
+__attribute__((visibility("hidden"))) uid_t pt_getuid_with_caller(const void *caller);
+__attribute__((visibility("hidden"))) uid_t pt_geteuid_with_caller(const void *caller);
 __attribute__((visibility("hidden"))) gid_t pt_getgid_with_caller(const void *caller);
 __attribute__((visibility("hidden"))) gid_t pt_getegid_with_caller(const void *caller);
 __attribute__((visibility("hidden"))) int pt_getgroups_with_caller(int gidsetsize, gid_t grouplist[], const void *caller);
 __attribute__((visibility("hidden"))) int pt_gethostuuid_with_caller(uuid_t id, const struct timespec *wait, const void *caller);
 __attribute__((visibility("hidden"))) int pt_getauid_with_caller(void *auid, const void *caller);
+__attribute__((visibility("hidden"))) int pt_getaudit_with_caller(void *auinfo, const void *caller);
 __attribute__((visibility("hidden"))) int pt_getaudit_addr_with_caller(void *auinfo, int length, const void *caller);
+__attribute__((visibility("hidden"))) mach_port_name_t pt_audit_session_self_with_caller(const void *caller);
 __attribute__((visibility("hidden"))) BOOL pt_is_hidden_thread_name(const char *name);
 __attribute__((visibility("hidden"))) BOOL pt_is_hidden_mach_thread(thread_act_t thr);
 __attribute__((visibility("hidden"))) int pt_kevent_with_caller(int kq, const struct kevent *changelist, int nchanges, struct kevent *eventlist, int nevents, const struct timespec *timeout, const void *caller);
@@ -196,9 +209,39 @@ __attribute__((visibility("hidden"))) void pt_sanitize_legacy_user64_stat_in_pla
 __attribute__((visibility("hidden"))) void pt_copy_stat64_to_legacy_user64_stat(const struct stat *src, void *dst_ub);
 __attribute__((visibility("hidden"))) bool pt_mig_prepare_trap_request(void *req_buf, mach_msg_bits_t bits, mach_msg_size_t send_size, mach_port_t remote_port, mach_port_t local_port, int req_id, bool receiving, int32_t *out_flavor, bool *out_target_is_self);
 __attribute__((visibility("hidden"))) void pt_mig_finish_trap_reply(void *rcv_buf, size_t rcv_cap, mach_port_t rcv_name, bool sending, bool receiving, bool had_req, int req_id, int32_t req_flavor, bool target_is_self, mach_port_t reply_port, kern_return_t kr, const void *caller);
+__attribute__((visibility("hidden"))) void pt_mig_finish_trap_reply_ex(void *send_buf, void *rcv_buf, size_t rcv_cap, mach_port_t rcv_name, bool sending, bool receiving, bool had_req, int req_id, int32_t req_flavor, bool target_is_self, mach_port_t reply_port, kern_return_t kr, const void *caller);
 
 struct OpaqueAudioComponent;
 __attribute__((visibility("hidden"))) BOOL pt_is_hidden_audio_component(struct OpaqueAudioComponent *comp);
+
+#ifndef CPU_SUBTYPE_ARM64_V8
+#define CPU_SUBTYPE_ARM64_V8 ((cpu_subtype_t)1)
+#endif
+#ifndef CPU_SUBTYPE_ARM64E
+#define CPU_SUBTYPE_ARM64E ((cpu_subtype_t)2)
+#endif
+
+static inline cpu_subtype_t pt_get_spoofed_cpu_subtype(const pt_device_profile_t *profile) {
+    if (profile != NULL && profile->model != NULL && strcmp(profile->model, "iPad6,7") == 0) {
+        return CPU_SUBTYPE_ARM64_V8;
+    }
+    return CPU_SUBTYPE_ARM64E;
+}
+
+static inline void pt_format_target_type(const char *oem_id, char *out_buf, size_t out_size) {
+    if (out_buf == NULL || out_size == 0) {
+        return;
+    }
+    if (oem_id == NULL || oem_id[0] == '\0') {
+        out_buf[0] = '\0';
+        return;
+    }
+    strlcpy(out_buf, oem_id, out_size);
+    size_t len = strlen(out_buf);
+    if (len > 2 && strcmp(out_buf + len - 2, "AP") == 0) {
+        out_buf[len - 2] = '\0';
+    }
+}
 
 #ifdef __cplusplus
 }

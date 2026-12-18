@@ -241,10 +241,7 @@ static inline void pt_shield_hit(pt_shield_probe_id_t id) {
 #endif
     uint32_t shard = (uint32_t)(((tp >> 6) ^ (tp >> 14)) & (PT_SHIELD_SHARD_WAYS - 1U));
     atomic_fetch_add_explicit(&s_pt_shield_shards[shard].c[(uint32_t)id], 1ULL, memory_order_relaxed);
-    uint64_t tick = atomic_fetch_add_explicit(&s_pt_shield_shards[shard].flush_tick, 1ULL, memory_order_relaxed);
-    if ((tick & 15ULL) == 15ULL) {
-        pt_telemetry_maybe_flush_on_hit();
-    }
+    pt_telemetry_maybe_flush_on_hit();
 }
 
 __attribute__((visibility("hidden"))) uint64_t pt_telemetry_continuous_ns_now(void);

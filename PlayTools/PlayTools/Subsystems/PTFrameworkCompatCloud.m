@@ -40,15 +40,19 @@ static size_t s_pt_compat_ent_next = 0;
 
 static void *s_compat_pushkit_desired_types_key = &s_compat_pushkit_desired_types_key;
 
+static _Atomic int s_pt_compat_env_disabled = -1;
+
 __attribute__((visibility("hidden"))) BOOL pt_compat_is_enabled(void) {
     if ([PTSafeMode isActive]) {
         return NO;
     }
-    const char *disableEnv = pt_raw_getenv("PLAYTOOLS_DISABLE_FRAMEWORK_COMPAT");
-    if (disableEnv != NULL && strcmp(disableEnv, "1") == 0) {
-        return NO;
+    int disabled = atomic_load_explicit(&s_pt_compat_env_disabled, memory_order_acquire);
+    if (disabled < 0) {
+        const char *disableEnv = pt_raw_getenv("PLAYTOOLS_DISABLE_FRAMEWORK_COMPAT");
+        disabled = (disableEnv != NULL && strcmp(disableEnv, "1") == 0) ? 1 : 0;
+        atomic_store_explicit(&s_pt_compat_env_disabled, disabled, memory_order_release);
     }
-    return YES;
+    return (disabled == 0) ? YES : NO;
 }
 
 __attribute__((visibility("hidden"))) void pt_compat_mark_hooks_ready(void) {
@@ -173,6 +177,10 @@ __attribute__((visibility("hidden"))) NSError *pt_compat_make_error(const char *
     return YES;
 }
 
++ (NSError *)pt_compatFallbackError {
+    return nil;
+}
+
 - (BOOL)isKindOfClass:(Class)aClass {
     if (aClass == Nil) {
         return NO;
@@ -186,6 +194,16 @@ __attribute__((visibility("hidden"))) NSError *pt_compat_make_error(const char *
     const char *clsName = [[self class] pt_compatTargetClassName];
     Class targetCls = (clsName != NULL) ? objc_getClass(clsName) : Nil;
     return [super isMemberOfClass:aClass] || (targetCls != Nil && aClass == targetCls);
+}
+
+- (BOOL)conformsToProtocol:(Protocol *)aProtocol {
+    if (aProtocol == NULL) {
+        return NO;
+    }
+    const char *clsName = [[self class] pt_compatTargetClassName];
+    Class targetCls = (clsName != NULL) ? objc_getClass(clsName) : Nil;
+    return [super conformsToProtocol:aProtocol] ||
+           (targetCls != Nil && [targetCls conformsToProtocol:aProtocol]);
 }
 
 - (NSMethodSignature *)methodSignatureForSelector:(SEL)aSelector {
@@ -207,6 +225,23 @@ __attribute__((visibility("hidden"))) NSError *pt_compat_make_error(const char *
 }
 
 - (void)forwardInvocation:(NSInvocation *)anInvocation {
+    NSError *fallbackErr = [[self class] pt_compatFallbackError];
+    if (fallbackErr != nil) {
+        Class blockCls = objc_getClass("NSBlock");
+        NSMethodSignature *ms = anInvocation.methodSignature;
+        NSInteger count = (ms != nil) ? (NSInteger)ms.numberOfArguments : 0;
+        for (NSInteger idx = count - 1; idx >= 2; idx--) {
+            const char *argType = [ms getArgumentTypeAtIndex:(NSUInteger)idx];
+            if (argType != NULL && argType[0] == '@') {
+                __unsafe_unretained id argObj = nil;
+                [anInvocation getArgument:&argObj atIndex:(NSUInteger)idx];
+                if (argObj != nil && blockCls != Nil && [argObj isKindOfClass:blockCls]) {
+                    pt_compat_invoke_block_with_error(argObj, fallbackErr);
+                    break;
+                }
+            }
+        }
+    }
     NSUInteger retLen = anInvocation.methodSignature.methodReturnLength;
     if (retLen > 0) {
         void *zeroBuf = calloc(1, retLen);
@@ -218,6 +253,135 @@ __attribute__((visibility("hidden"))) NSError *pt_compat_make_error(const char *
 }
 
 @end
+
+static const char *pt_compat_strip_sig_qualifiers(const char *typeStr) {
+    if (typeStr == NULL) {
+        return NULL;
+    }
+    while (*typeStr == 'r' || *typeStr == 'n' || *typeStr == 'N' ||
+           *typeStr == 'o' || *typeStr == 'O' || *typeStr == 'R' || *typeStr == 'V') {
+        typeStr++;
+    }
+    return typeStr;
+}
+
+static BOOL pt_compat_sig_is_void_ret(NSMethodSignature *ms) {
+    if (ms == nil) {
+        return NO;
+    }
+    const char *ret = pt_compat_strip_sig_qualifiers(ms.methodReturnType);
+    return (ret != NULL && ret[0] == 'v');
+}
+
+static BOOL pt_compat_sig_is_obj_arg(const char *typeStr) {
+    const char *t = pt_compat_strip_sig_qualifiers(typeStr);
+    return (t != NULL && t[0] == '@');
+}
+
+static BOOL pt_compat_sig_is_bool_arg(const char *typeStr) {
+    const char *t = pt_compat_strip_sig_qualifiers(typeStr);
+    return (t != NULL && (t[0] == 'B' || t[0] == 'c'));
+}
+
+static BOOL pt_compat_sig_is_int_arg(const char *typeStr) {
+    const char *t = pt_compat_strip_sig_qualifiers(typeStr);
+    if (t == NULL) {
+        return NO;
+    }
+    char c = t[0];
+    return c == 'q' || c == 'Q' || c == 'i' || c == 'I' || c == 'l' || c == 'L' || c == 's' || c == 'S';
+}
+
+__attribute__((visibility("hidden"))) void pt_compat_invoke_block_with_error(id blockObj, NSError *error) {
+    Class blockCls = objc_getClass("NSBlock");
+    if (blockObj == nil || blockCls == Nil || ![blockObj isKindOfClass:blockCls]) {
+        return;
+    }
+    const char *sig = pt_compat_get_block_signature(blockObj);
+    if (sig == NULL) {
+        return;
+    }
+    NSMethodSignature *ms = nil;
+    @try {
+        ms = [NSMethodSignature signatureWithObjCTypes:sig];
+    } @catch (NSException *exception) {
+        (void)exception;
+        return;
+    }
+    if (!pt_compat_sig_is_void_ret(ms)) {
+        return;
+    }
+    id blkCopy = [blockObj copy];
+    NSUInteger argc = ms.numberOfArguments;
+    if (argc == 1) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+            ((void (^)(void))blkCopy)();
+        });
+        return;
+    }
+    if (argc == 2) {
+        const char *arg1 = [ms getArgumentTypeAtIndex:1];
+        if (pt_compat_sig_is_obj_arg(arg1)) {
+            pt_compat_async_err(blkCopy, error);
+        } else if (pt_compat_sig_is_bool_arg(arg1)) {
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+                ((void (^)(BOOL))blkCopy)(NO);
+            });
+        } else if (pt_compat_sig_is_int_arg(arg1)) {
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+                ((void (^)(NSInteger))blkCopy)(0);
+            });
+        }
+        return;
+    }
+    if (argc == 3) {
+        const char *arg1 = [ms getArgumentTypeAtIndex:1];
+        const char *arg2 = [ms getArgumentTypeAtIndex:2];
+        if (pt_compat_sig_is_obj_arg(arg1) && pt_compat_sig_is_obj_arg(arg2)) {
+            pt_compat_async_obj_err(blkCopy, nil, error);
+        } else if (pt_compat_sig_is_bool_arg(arg1) && pt_compat_sig_is_obj_arg(arg2)) {
+            pt_compat_async_bool_err(blkCopy, NO, error);
+        } else if (pt_compat_sig_is_int_arg(arg1) && pt_compat_sig_is_obj_arg(arg2)) {
+            pt_compat_async_int_err(blkCopy, 0, error);
+        } else if (pt_compat_sig_is_obj_arg(arg1) && pt_compat_sig_is_bool_arg(arg2)) {
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+                ((void (^)(id, BOOL))blkCopy)(error, NO);
+            });
+        }
+        return;
+    }
+    if (argc == 4) {
+        const char *arg1 = [ms getArgumentTypeAtIndex:1];
+        const char *arg2 = [ms getArgumentTypeAtIndex:2];
+        const char *arg3 = [ms getArgumentTypeAtIndex:3];
+        if (pt_compat_sig_is_obj_arg(arg1) && pt_compat_sig_is_obj_arg(arg2) && pt_compat_sig_is_obj_arg(arg3)) {
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+                ((void (^)(id, id, NSError *))blkCopy)(nil, nil, error);
+            });
+        } else if (pt_compat_sig_is_bool_arg(arg1) && pt_compat_sig_is_obj_arg(arg2) && pt_compat_sig_is_obj_arg(arg3)) {
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+                ((void (^)(BOOL, id, NSError *))blkCopy)(NO, nil, error);
+            });
+        } else if (pt_compat_sig_is_obj_arg(arg1) && pt_compat_sig_is_bool_arg(arg2) && pt_compat_sig_is_obj_arg(arg3)) {
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+                ((void (^)(id, BOOL, NSError *))blkCopy)(nil, NO, error);
+            });
+        }
+        return;
+    }
+    if (argc == 5) {
+        const char *arg1 = [ms getArgumentTypeAtIndex:1];
+        const char *arg2 = [ms getArgumentTypeAtIndex:2];
+        const char *arg3 = [ms getArgumentTypeAtIndex:3];
+        const char *arg4 = [ms getArgumentTypeAtIndex:4];
+        if (pt_compat_sig_is_obj_arg(arg1) && pt_compat_sig_is_obj_arg(arg2) &&
+            pt_compat_sig_is_obj_arg(arg3) && pt_compat_sig_is_obj_arg(arg4)) {
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+                ((void (^)(id, id, id, NSError *))blkCopy)(nil, nil, nil, error);
+            });
+        }
+    }
+}
 
 __attribute__((visibility("hidden"))) void pt_compat_async_err(void (^completion)(NSError *error), NSError *error) {
     if (completion == nil) {
@@ -300,6 +464,29 @@ static id pt_compat_copy_block_for_selector(id target, SEL sel) {
     return (blk != nil) ? [blk copy] : nil;
 }
 
+static void pt_compat_clear_block_selector(id target, const char *getterName) {
+    if (target == nil || getterName == NULL || getterName[0] == '\0') {
+        return;
+    }
+    size_t len = strlen(getterName);
+    if (len > 120U) {
+        return;
+    }
+    char setBuf[128];
+    setBuf[0] = 's';
+    setBuf[1] = 'e';
+    setBuf[2] = 't';
+    char first = getterName[0];
+    setBuf[3] = (first >= 'a' && first <= 'z') ? (char)(first - ('a' - 'A')) : first;
+    memcpy(setBuf + 4U, getterName + 1U, len - 1U);
+    setBuf[3U + len] = ':';
+    setBuf[4U + len] = '\0';
+    SEL setSel = sel_registerName(setBuf);
+    if ([target respondsToSelector:setSel]) {
+        ((void (*)(id, SEL, id))objc_msgSend)(target, setSel, nil);
+    }
+}
+
 static id pt_compat_copy_first_block(id target, const char *primarySel, const char *altSel) {
     id blk = (primarySel != NULL) ? pt_compat_copy_block_for_selector(target, sel_registerName(primarySel)) : nil;
     if (blk == nil && altSel != NULL) {
@@ -338,7 +525,7 @@ static void pt_compat_complete_ck_operation(id operation) {
         { "discoverAllUserIdentitiesCompletionBlock", NULL, "discoverAllUserIdentitiesResultBlock", NULL, PT_CK_SIG_ERR, PT_CK_SIG_ERR },
         { "fetchWebAuthTokenCompletionBlock", NULL, "fetchWebAuthTokenResultBlock", NULL, PT_CK_SIG_OBJ_ERR, PT_CK_SIG_OBJ_ERR },
         { "fetchRecordChangesCompletionBlock", NULL, "fetchRecordChangesResultBlock", NULL, PT_CK_SIG_OBJ_OBJ_ERR, PT_CK_SIG_OBJ_ERR },
-        { "shareRequestAccessCompletionBlock", NULL, "shareRequestAccessResultBlock", NULL, PT_CK_SIG_ERR, PT_CK_SIG_ERR },
+        { "shareRequestAccessCompletionBlock", "shareAccessRequestCompletionBlock", "shareAccessRequestResultBlock", "shareRequestAccessResultBlock", PT_CK_SIG_ERR, PT_CK_SIG_ERR },
         { "leaveSharesCompletionBlock", NULL, "leaveSharesResultBlock", NULL, PT_CK_SIG_ERR, PT_CK_SIG_ERR },
     };
 
@@ -355,10 +542,17 @@ static void pt_compat_complete_ck_operation(id operation) {
             [blocks addObject:blk];
             [sigs addObject:@(sig)];
         }
+        pt_compat_clear_block_selector(operation, kCKOpCallbacks[i].compSel);
+        pt_compat_clear_block_selector(operation, kCKOpCallbacks[i].compAltSel);
+        pt_compat_clear_block_selector(operation, kCKOpCallbacks[i].resSel);
+        pt_compat_clear_block_selector(operation, kCKOpCallbacks[i].resAltSel);
     }
     void (^baseCompletion)(void) = [operation respondsToSelector:@selector(completionBlock)]
         ? [[operation completionBlock] copy]
         : nil;
+    if (baseCompletion != nil && [operation respondsToSelector:@selector(setCompletionBlock:)]) {
+        [operation setCompletionBlock:nil];
+    }
 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
         NSError *err = pt_compat_ck_not_authenticated_error();
@@ -386,9 +580,142 @@ static void pt_compat_complete_ck_operation(id operation) {
     });
 }
 
+@class PTCompatCKContainer;
+
+__attribute__((visibility("hidden")))
+@interface PTCompatCKContainerImplementation : PTCompatProxyBase
+@property (nonatomic, copy) NSString *containerIdentifier;
+- (instancetype)initWithContainerIdentifier:(NSString *)identifier;
+@end
+
+@implementation PTCompatCKContainerImplementation
+
++ (const char *)pt_compatTargetClassName {
+    return "CKContainerImplementation";
+}
+
++ (BOOL)pt_compatReturnsFallbackVoidSignature {
+    return NO;
+}
+
++ (NSError *)pt_compatFallbackError {
+    return pt_compat_ck_not_authenticated_error();
+}
+
+- (instancetype)initWithContainerIdentifier:(NSString *)identifier {
+    self = [super init];
+    if (self != nil) {
+        _containerIdentifier = [identifier copy] ?: @"iCloud.app.default";
+    }
+    return self;
+}
+
+- (void)_scheduleConvenienceOperation:(id)operation
+                    wrappingContainer:(id)container
+             convenienceConfiguration:(id)configuration {
+    (void)container;
+    (void)configuration;
+    pt_compat_complete_ck_operation(operation);
+}
+
+- (void)addOperation:(id)operation
+   wrappingContainer:(id)container
+convenienceConfiguration:(id)configuration {
+    (void)container;
+    (void)configuration;
+    pt_compat_complete_ck_operation(operation);
+}
+
+- (void)_addPreparedConvenienceOperation:(id)operation {
+    pt_compat_complete_ck_operation(operation);
+}
+
+- (void)accountStatusWithCompletionHandler:(void (^)(NSInteger accountStatus, NSError *error))completionHandler {
+    pt_compat_async_int_err(completionHandler, 3 /* CKAccountStatusNoAccount */, nil);
+}
+
+- (void)statusForApplicationPermission:(NSUInteger)applicationPermission
+                     completionHandler:(void (^)(NSInteger applicationPermissionStatus, NSError *error))completionHandler {
+    (void)applicationPermission;
+    pt_compat_async_int_err(completionHandler, 2 /* CKApplicationPermissionStatusDenied */, nil);
+}
+
+- (void)requestApplicationPermission:(NSUInteger)applicationPermission
+                   completionHandler:(void (^)(NSInteger applicationPermissionStatus, NSError *error))completionHandler {
+    (void)applicationPermission;
+    pt_compat_async_int_err(completionHandler, 2 /* CKApplicationPermissionStatusDenied */, nil);
+}
+
+@end
+
+__attribute__((visibility("hidden")))
+@interface PTCompatCKDatabaseImplementation : PTCompatProxyBase
+@property (nonatomic, assign) NSInteger databaseScope;
+@property (nonatomic, weak) PTCompatCKContainerImplementation *containerImplementation;
+- (instancetype)initWithScope:(NSInteger)scope containerImplementation:(PTCompatCKContainerImplementation *)containerImpl;
+@end
+
+@implementation PTCompatCKDatabaseImplementation
+
++ (const char *)pt_compatTargetClassName {
+    return "CKDatabaseImplementation";
+}
+
++ (BOOL)pt_compatReturnsFallbackVoidSignature {
+    return NO;
+}
+
++ (NSError *)pt_compatFallbackError {
+    return pt_compat_ck_not_authenticated_error();
+}
+
+- (instancetype)initWithScope:(NSInteger)scope containerImplementation:(PTCompatCKContainerImplementation *)containerImpl {
+    self = [super init];
+    if (self != nil) {
+        _databaseScope = scope;
+        _containerImplementation = containerImpl;
+    }
+    return self;
+}
+
+- (NSInteger)scope {
+    return _databaseScope;
+}
+
+- (void)_scheduleConvenienceOperation:(id)operation
+                     wrappingDatabase:(id)database
+             convenienceConfiguration:(id)configuration {
+    (void)database;
+    (void)configuration;
+    pt_compat_complete_ck_operation(operation);
+}
+
+- (void)addOperation:(id)operation
+    wrappingDatabase:(id)database
+convenienceConfiguration:(id)configuration {
+    (void)database;
+    (void)configuration;
+    pt_compat_complete_ck_operation(operation);
+}
+
+- (void)_addOperation:(id)operation
+     wrappingDatabase:(id)database
+convenienceConfiguration:(id)configuration
+        isConvenience:(BOOL)isConvenience {
+    (void)database;
+    (void)configuration;
+    (void)isConvenience;
+    pt_compat_complete_ck_operation(operation);
+}
+
+@end
+
 __attribute__((visibility("hidden")))
 @interface PTCompatCKDatabase : PTCompatProxyBase
 @property (nonatomic, assign) NSInteger databaseScope;
+@property (nonatomic, weak) PTCompatCKContainer *container;
+@property (nonatomic, strong) PTCompatCKDatabaseImplementation *implementation;
+- (instancetype)initWithScope:(NSInteger)scope container:(PTCompatCKContainer *)container;
 @end
 
 @implementation PTCompatCKDatabase
@@ -401,12 +728,48 @@ __attribute__((visibility("hidden")))
     return NO;
 }
 
++ (NSError *)pt_compatFallbackError {
+    return pt_compat_ck_not_authenticated_error();
+}
+
 - (instancetype)initWithScope:(NSInteger)scope {
+    return [self initWithScope:scope container:nil];
+}
+
+- (instancetype)initWithScope:(NSInteger)scope container:(PTCompatCKContainer *)container {
     self = [super init];
     if (self != nil) {
         _databaseScope = scope;
+        _container = container;
+        id contObj = (id)container;
+        id implObj = [contObj respondsToSelector:@selector(implementation)]
+            ? ((id (*)(id, SEL))objc_msgSend)(contObj, @selector(implementation))
+            : nil;
+        PTCompatCKContainerImplementation *contImpl = [implObj isKindOfClass:[PTCompatCKContainerImplementation class]]
+            ? (PTCompatCKContainerImplementation *)implObj
+            : nil;
+        _implementation = [[PTCompatCKDatabaseImplementation alloc] initWithScope:scope containerImplementation:contImpl];
     }
     return self;
+}
+
+- (instancetype)initInternalWithImplementation:(id)implementation container:(id)container {
+    NSInteger scope = [implementation respondsToSelector:@selector(databaseScope)]
+        ? ((NSInteger (*)(id, SEL))objc_msgSend)(implementation, @selector(databaseScope))
+        : ([implementation respondsToSelector:@selector(scope)]
+               ? ((NSInteger (*)(id, SEL))objc_msgSend)(implementation, @selector(scope))
+               : 2);
+    Class contCls = objc_lookUpClass("PTCompatCKContainer");
+    id contArg = (contCls != Nil && [container isKindOfClass:contCls]) ? container : nil;
+    self = [self initWithScope:scope container:contArg];
+    if (self != nil && [implementation isKindOfClass:[PTCompatCKDatabaseImplementation class]]) {
+        _implementation = implementation;
+    }
+    return self;
+}
+
+- (NSInteger)scope {
+    return _databaseScope;
 }
 
 - (void)addOperation:(id)operation {
@@ -450,9 +813,12 @@ PT_CK_DB_FAIL_1((void)deleteSubscriptionWithID:(NSString *)subscriptionID, subsc
 __attribute__((visibility("hidden")))
 @interface PTCompatCKContainer : PTCompatProxyBase
 @property (nonatomic, copy) NSString *containerIdentifier;
+@property (nonatomic, strong) id convenienceConfiguration;
+@property (nonatomic, strong) PTCompatCKContainerImplementation *implementation;
 @property (nonatomic, strong) PTCompatCKDatabase *publicCloudDatabase;
 @property (nonatomic, strong) PTCompatCKDatabase *privateCloudDatabase;
 @property (nonatomic, strong) PTCompatCKDatabase *sharedCloudDatabase;
+@property (nonatomic, strong) PTCompatCKDatabase *organizationCloudDatabase;
 @end
 
 @implementation PTCompatCKContainer
@@ -465,15 +831,58 @@ __attribute__((visibility("hidden")))
     return NO;
 }
 
++ (NSError *)pt_compatFallbackError {
+    return pt_compat_ck_not_authenticated_error();
+}
+
+- (void)pt_initDatabasesWithIdentifier:(NSString *)ident
+                        implementation:(PTCompatCKContainerImplementation *)impl
+              convenienceConfiguration:(id)convenienceConfig {
+    _containerIdentifier = [ident copy] ?: @"iCloud.app.default";
+    _implementation = impl ?: [[PTCompatCKContainerImplementation alloc] initWithContainerIdentifier:_containerIdentifier];
+    _convenienceConfiguration = convenienceConfig;
+    _publicCloudDatabase = [[PTCompatCKDatabase alloc] initWithScope:1 container:self];
+    _privateCloudDatabase = [[PTCompatCKDatabase alloc] initWithScope:2 container:self];
+    _sharedCloudDatabase = [[PTCompatCKDatabase alloc] initWithScope:3 container:self];
+    _organizationCloudDatabase = [[PTCompatCKDatabase alloc] initWithScope:4 container:self];
+}
+
 - (instancetype)initWithContainerIdentifier:(NSString *)identifier {
     self = [super init];
     if (self != nil) {
-        _containerIdentifier = [identifier copy] ?: @"iCloud.app.default";
-        _publicCloudDatabase = [[PTCompatCKDatabase alloc] initWithScope:1];
-        _privateCloudDatabase = [[PTCompatCKDatabase alloc] initWithScope:2];
-        _sharedCloudDatabase = [[PTCompatCKDatabase alloc] initWithScope:3];
+        NSString *ident = [identifier copy] ?: @"iCloud.app.default";
+        PTCompatCKContainerImplementation *impl = [[PTCompatCKContainerImplementation alloc] initWithContainerIdentifier:ident];
+        [self pt_initDatabasesWithIdentifier:ident implementation:impl convenienceConfiguration:nil];
     }
     return self;
+}
+
+- (instancetype)initWithImplementation:(id)implementation convenienceConfiguration:(id)convenienceConfiguration {
+    self = [super init];
+    if (self != nil) {
+        NSString *ident = [implementation respondsToSelector:@selector(containerIdentifier)]
+            ? [implementation containerIdentifier]
+            : nil;
+        PTCompatCKContainerImplementation *impl = [implementation isKindOfClass:[PTCompatCKContainerImplementation class]]
+            ? (PTCompatCKContainerImplementation *)implementation
+            : [[PTCompatCKContainerImplementation alloc] initWithContainerIdentifier:ident ?: @"iCloud.app.default"];
+        [self pt_initDatabasesWithIdentifier:(ident ?: impl.containerIdentifier)
+                              implementation:impl
+                    convenienceConfiguration:convenienceConfiguration];
+    }
+    return self;
+}
+
+- (instancetype)initWithImplementation:(id)implementation {
+    return [self initWithImplementation:implementation convenienceConfiguration:nil];
+}
+
+- (instancetype)initUnconfiguredContainerWithImplementation:(id)implementation {
+    return [self initWithImplementation:implementation convenienceConfiguration:nil];
+}
+
+- (id)configuredWith:(id)configuration {
+    return [[PTCompatCKContainer alloc] initWithImplementation:self.implementation convenienceConfiguration:configuration];
 }
 
 - (id)databaseWithDatabaseScope:(NSInteger)databaseScope {
@@ -482,6 +891,8 @@ __attribute__((visibility("hidden")))
             return self.publicCloudDatabase;
         case 3:
             return self.sharedCloudDatabase;
+        case 4:
+            return self.organizationCloudDatabase;
         default:
             return self.privateCloudDatabase;
     }
@@ -558,6 +969,7 @@ static PTCompatCKContainer *pt_compat_cached_ck_container(NSString *identifier) 
 
 __attribute__((visibility("hidden")))
 @interface PTCompatUbiquitousKVS : PTCompatProxyBase
++ (instancetype)storeWithIdentifier:(NSString *)storeIdentifier;
 @end
 
 @implementation PTCompatUbiquitousKVS {
@@ -575,42 +987,83 @@ __attribute__((visibility("hidden")))
     static PTCompatUbiquitousKVS *s_shared = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        s_shared = [[PTCompatUbiquitousKVS alloc] init];
+        s_shared = [[PTCompatUbiquitousKVS alloc] initWithPersistenceSuffix:nil persist:YES];
     });
     return s_shared;
 }
 
++ (NSString *)pt_compatStoreSuffixForIdentifier:(NSString *)identifier {
+    uint64_t hash = 14695981039346656037ULL;
+    NSData *utf8 = [identifier dataUsingEncoding:NSUTF8StringEncoding];
+    const uint8_t *bytes = (const uint8_t *)utf8.bytes;
+    for (NSUInteger i = 0; i < utf8.length; i++) {
+        hash ^= (uint64_t)bytes[i];
+        hash *= 1099511628211ULL;
+    }
+    return [NSString stringWithFormat:@"%016llx", (unsigned long long)hash];
+}
+
++ (instancetype)storeWithIdentifier:(NSString *)storeIdentifier {
+    static os_unfair_lock s_storeLock = OS_UNFAIR_LOCK_INIT;
+    static NSMutableDictionary<NSString *, PTCompatUbiquitousKVS *> *s_stores = nil;
+    NSString *key = (storeIdentifier.length > 0) ? storeIdentifier : @"default";
+    os_unfair_lock_lock(&s_storeLock);
+    if (s_stores == nil) {
+        s_stores = [NSMutableDictionary dictionary];
+    }
+    PTCompatUbiquitousKVS *store = s_stores[key];
+    if (store == nil) {
+        NSString *suffix = [self pt_compatStoreSuffixForIdentifier:key];
+        store = [[PTCompatUbiquitousKVS alloc] initWithPersistenceSuffix:suffix persist:YES];
+        s_stores[key] = store;
+    }
+    os_unfair_lock_unlock(&s_storeLock);
+    return store;
+}
+
 - (instancetype)init {
+    return [self initWithPersistenceSuffix:nil persist:NO];
+}
+
+- (instancetype)initWithPersistenceSuffix:(NSString *)suffix persist:(BOOL)persistToDisk {
     self = [super init];
     if (self != nil) {
         _lock = OS_UNFAIR_LOCK_INIT;
         _storage = [NSMutableDictionary dictionary];
         _defaults = [NSMutableDictionary dictionary];
-        pt_enter_internal_scope();
-        NSString *libDir = [NSSearchPathForDirectoriesInDomains(NSLibraryDirectory, NSUserDomainMask, YES) firstObject];
-        if (libDir.length > 0) {
-            NSString *prefsDir = [libDir stringByAppendingPathComponent:@"Preferences"];
-            [[NSFileManager defaultManager] createDirectoryAtPath:prefsDir
-                                      withIntermediateDirectories:YES
-                                                       attributes:nil
-                                                            error:nil];
-            _plistPath = [[prefsDir stringByAppendingPathComponent:@".com.apple.ubiquity.kvs.plist"] copy];
-            NSData *data = [NSData dataWithContentsOfFile:_plistPath];
-            if (data.length == 0) {
-                NSString *legacyPath = [prefsDir stringByAppendingPathComponent:@"PTCompatUbiquitousKVS.plist"];
-                data = [NSData dataWithContentsOfFile:legacyPath];
-            }
-            if (data.length > 0) {
-                id obj = [NSPropertyListSerialization propertyListWithData:data
-                                                                   options:NSPropertyListImmutable
-                                                                    format:NULL
-                                                                     error:nil];
-                if ([obj isKindOfClass:[NSDictionary class]]) {
-                    [_storage addEntriesFromDictionary:(NSDictionary *)obj];
+        if (persistToDisk) {
+            pt_enter_internal_scope();
+            @try {
+                NSString *libDir = [NSSearchPathForDirectoriesInDomains(NSLibraryDirectory, NSUserDomainMask, YES) firstObject];
+                if (libDir.length > 0) {
+                    NSString *prefsDir = [libDir stringByAppendingPathComponent:@"Preferences"];
+                    [[NSFileManager defaultManager] createDirectoryAtPath:prefsDir
+                                              withIntermediateDirectories:YES
+                                                               attributes:nil
+                                                                    error:nil];
+                    NSString *fileName = (suffix.length > 0)
+                        ? [NSString stringWithFormat:@".com.apple.ubiquity.kvs.%@.plist", suffix]
+                        : @".com.apple.ubiquity.kvs.plist";
+                    _plistPath = [[prefsDir stringByAppendingPathComponent:fileName] copy];
+                    NSData *data = [NSData dataWithContentsOfFile:_plistPath];
+                    if (data.length == 0 && suffix.length == 0) {
+                        NSString *legacyPath = [prefsDir stringByAppendingPathComponent:@"PTCompatUbiquitousKVS.plist"];
+                        data = [NSData dataWithContentsOfFile:legacyPath];
+                    }
+                    if (data.length > 0) {
+                        id obj = [NSPropertyListSerialization propertyListWithData:data
+                                                                           options:NSPropertyListImmutable
+                                                                            format:NULL
+                                                                             error:nil];
+                        if ([obj isKindOfClass:[NSDictionary class]]) {
+                            [_storage addEntriesFromDictionary:(NSDictionary *)obj];
+                        }
+                    }
                 }
+            } @finally {
+                pt_leave_internal_scope();
             }
         }
-        pt_leave_internal_scope();
     }
     return self;
 }
@@ -629,13 +1082,42 @@ __attribute__((visibility("hidden")))
     if (![aKey isKindOfClass:[NSString class]]) {
         return;
     }
+    if (anObject != nil && [aKey lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 64U) {
+        return;
+    }
+    BOOL changed = NO;
     os_unfair_lock_lock(&_lock);
     if (anObject == nil) {
-        [_storage removeObjectForKey:aKey];
-    } else {
-        _storage[aKey] = ([anObject conformsToProtocol:@protocol(NSCopying)]) ? [anObject copy] : anObject;
+        if (_storage[aKey] != nil) {
+            [_storage removeObjectForKey:aKey];
+            changed = YES;
+        }
+    } else if ([NSPropertyListSerialization propertyList:anObject isValidForFormat:NSPropertyListBinaryFormat_v1_0]) {
+        BOOL isNewKey = (_storage[aKey] == nil);
+        if (!isNewKey || _storage.count < 1024U) {
+            NSData *valData = [NSPropertyListSerialization dataWithPropertyList:anObject
+                                                                         format:NSPropertyListBinaryFormat_v1_0
+                                                                        options:0
+                                                                          error:nil];
+            if (valData != nil && valData.length <= (1024U * 1024U)) {
+                NSMutableDictionary<NSString *, id> *candidate = [_storage mutableCopy];
+                id storedVal = ([anObject conformsToProtocol:@protocol(NSCopying)]) ? [anObject copy] : anObject;
+                candidate[aKey] = storedVal;
+                NSData *totalData = [NSPropertyListSerialization dataWithPropertyList:candidate
+                                                                               format:NSPropertyListBinaryFormat_v1_0
+                                                                              options:0
+                                                                                error:nil];
+                if (totalData != nil && totalData.length <= (1024U * 1024U)) {
+                    _storage[aKey] = storedVal;
+                    changed = YES;
+                }
+            }
+        }
     }
     os_unfair_lock_unlock(&_lock);
+    if (changed && _plistPath.length > 0) {
+        [self synchronize];
+    }
 }
 
 - (void)removeObjectForKey:(NSString *)aKey { [self setObject:nil forKey:aKey]; }
@@ -705,8 +1187,12 @@ __attribute__((visibility("hidden")))
         return NO;
     }
     pt_enter_internal_scope();
-    BOOL ok = [data writeToFile:_plistPath atomically:YES];
-    pt_leave_internal_scope();
+    BOOL ok = NO;
+    @try {
+        ok = [data writeToFile:_plistPath atomically:YES];
+    } @finally {
+        pt_leave_internal_scope();
+    }
     return ok;
 }
 
@@ -734,17 +1220,32 @@ __attribute__((visibility("hidden")))
 - (NSUInteger)maximumDataLengthPerKey { return 1024U * 1024U; }
 - (NSUInteger)maximumTotalDataLength { return 1024U * 1024U; }
 
-- (instancetype)initWithBundleIdentifier:(NSString *)bundleIdentifier { (void)bundleIdentifier; return [self init]; }
+- (instancetype)initWithBundleIdentifier:(NSString *)bundleIdentifier { (void)bundleIdentifier; return [self initWithPersistenceSuffix:nil persist:NO]; }
 - (instancetype)initWithBundleIdentifier:(NSString *)bundleIdentifier storeIdentifier:(NSString *)storeIdentifier {
-    (void)bundleIdentifier; (void)storeIdentifier; return [self init];
+    (void)bundleIdentifier;
+    if (storeIdentifier.length > 0) {
+        return [self initWithPersistenceSuffix:[PTCompatUbiquitousKVS pt_compatStoreSuffixForIdentifier:storeIdentifier]
+                                       persist:YES];
+    }
+    return [self initWithPersistenceSuffix:nil persist:NO];
 }
 - (instancetype)initWithBundleIdentifier:(NSString *)bundleIdentifier
                          storeIdentifier:(NSString *)storeIdentifier
                          additionalStore:(BOOL)additionalStore {
-    (void)bundleIdentifier; (void)storeIdentifier; (void)additionalStore; return [self init];
+    (void)bundleIdentifier; (void)additionalStore;
+    if (storeIdentifier.length > 0) {
+        return [self initWithPersistenceSuffix:[PTCompatUbiquitousKVS pt_compatStoreSuffixForIdentifier:storeIdentifier]
+                                       persist:YES];
+    }
+    return [self initWithPersistenceSuffix:nil persist:NO];
 }
 - (instancetype)initWithStoreIdentifier:(NSString *)storeIdentifier type:(NSInteger)type {
-    (void)storeIdentifier; (void)type; return [self init];
+    (void)type;
+    if (storeIdentifier.length > 0) {
+        return [self initWithPersistenceSuffix:[PTCompatUbiquitousKVS pt_compatStoreSuffixForIdentifier:storeIdentifier]
+                                       persist:YES];
+    }
+    return [self initWithPersistenceSuffix:nil persist:NO];
 }
 
 @end
@@ -798,6 +1299,115 @@ __attribute__((visibility("hidden")))
         return NO;
     }
     return [self pm_ptc_nspcc_initializeCloudKitSchemaWithOptions:options error:error];
+}
+
++ (id)pm_ptc_kvs_additionalStoreWithIdentifier:(NSString *)identifier {
+    if (pt_compat_is_enabled() &&
+        !pt_compat_process_has_live_entitlement(CFSTR("com.apple.developer.ubiquity-kvstore-identifier"))) {
+        return [PTCompatUbiquitousKVS storeWithIdentifier:identifier];
+    }
+    return [self pm_ptc_kvs_additionalStoreWithIdentifier:identifier];
+}
+
+- (id)pm_ptc_kvs_initWithStoreIdentifier:(NSString *)identifier type:(NSInteger)type __attribute__((objc_method_family(init))) {
+    if (pt_compat_is_enabled() &&
+        !pt_compat_process_has_live_entitlement(CFSTR("com.apple.developer.ubiquity-kvstore-identifier"))) {
+        return (id)[PTCompatUbiquitousKVS storeWithIdentifier:identifier];
+    }
+    return [self pm_ptc_kvs_initWithStoreIdentifier:identifier type:type];
+}
+
+- (void)pm_ptc_npsc_addPersistentStoreWithDescription:(id)storeDescription
+                                  completionHandler:(void (^)(id description, NSError *error))block {
+    if (pt_compat_is_enabled() &&
+        !pt_compat_process_has_live_array_entitlement(CFSTR("com.apple.developer.icloud-container-identifiers"))) {
+        if ([storeDescription respondsToSelector:@selector(setCloudKitContainerOptions:)]) {
+            [(id)storeDescription setCloudKitContainerOptions:nil];
+        }
+    }
+    [self pm_ptc_npsc_addPersistentStoreWithDescription:storeDescription completionHandler:block];
+}
+
+- (void)pm_ptc_nspcc_acceptShareInvitationsFromMetadata:(id)metadata
+                                    intoPersistentStore:(id)persistentStore
+                                             completion:(void (^)(NSArray *accepted, NSError *error))completion {
+    if (pt_compat_is_enabled() &&
+        !pt_compat_process_has_live_array_entitlement(CFSTR("com.apple.developer.icloud-container-identifiers"))) {
+        pt_compat_async_obj_err(completion, nil, pt_compat_ck_not_authenticated_error());
+        return;
+    }
+    [self pm_ptc_nspcc_acceptShareInvitationsFromMetadata:metadata intoPersistentStore:persistentStore completion:completion];
+}
+
+- (void)pm_ptc_nspcc_purgeObjectsAndRecordsInZoneWithID:(id)zoneID
+                                      inPersistentStore:(id)persistentStore
+                                             completion:(void (^)(id deletedZoneID, NSError *error))completion {
+    if (pt_compat_is_enabled() &&
+        !pt_compat_process_has_live_array_entitlement(CFSTR("com.apple.developer.icloud-container-identifiers"))) {
+        pt_compat_async_obj_err(completion, nil, pt_compat_ck_not_authenticated_error());
+        return;
+    }
+    [self pm_ptc_nspcc_purgeObjectsAndRecordsInZoneWithID:zoneID inPersistentStore:persistentStore completion:completion];
+}
+
+- (void)pm_ptc_nspcc_persistUpdatedShare:(id)share
+                       inPersistentStore:(id)persistentStore
+                              completion:(void (^)(id savedShare, NSError *error))completion {
+    if (pt_compat_is_enabled() &&
+        !pt_compat_process_has_live_array_entitlement(CFSTR("com.apple.developer.icloud-container-identifiers"))) {
+        pt_compat_async_obj_err(completion, nil, pt_compat_ck_not_authenticated_error());
+        return;
+    }
+    [self pm_ptc_nspcc_persistUpdatedShare:share inPersistentStore:persistentStore completion:completion];
+}
+
+- (void)pm_ptc_nspcc_fetchParticipantsMatchingLookupInfos:(NSArray *)lookupInfos
+                                      intoPersistentStore:(id)persistentStore
+                                               completion:(void (^)(NSArray *participants, NSError *error))completion {
+    if (pt_compat_is_enabled() &&
+        !pt_compat_process_has_live_array_entitlement(CFSTR("com.apple.developer.icloud-container-identifiers"))) {
+        pt_compat_async_obj_err(completion, nil, pt_compat_ck_not_authenticated_error());
+        return;
+    }
+    [self pm_ptc_nspcc_fetchParticipantsMatchingLookupInfos:lookupInfos intoPersistentStore:persistentStore completion:completion];
+}
+
+- (NSDictionary *)pm_ptc_nspcc_fetchSharesMatchingObjectIDs:(NSArray *)objectIDs error:(NSError **)error {
+    if (pt_compat_is_enabled() &&
+        !pt_compat_process_has_live_array_entitlement(CFSTR("com.apple.developer.icloud-container-identifiers"))) {
+        if (error != NULL) {
+            *error = pt_compat_ck_not_authenticated_error();
+        }
+        return nil;
+    }
+    return [self pm_ptc_nspcc_fetchSharesMatchingObjectIDs:objectIDs error:error];
+}
+
+- (NSArray *)pm_ptc_nspcc_fetchSharesInPersistentStore:(id)persistentStore error:(NSError **)error {
+    if (pt_compat_is_enabled() &&
+        !pt_compat_process_has_live_array_entitlement(CFSTR("com.apple.developer.icloud-container-identifiers"))) {
+        if (error != NULL) {
+            *error = pt_compat_ck_not_authenticated_error();
+        }
+        return nil;
+    }
+    return [self pm_ptc_nspcc_fetchSharesInPersistentStore:persistentStore error:error];
+}
+
+- (void)pm_ptc_nspcc_shareManagedObjects:(NSArray *)managedObjects
+                                 toShare:(id)share
+                              completion:(void (^)(NSSet *objectIDs, id shareOut, id container, NSError *error))completion {
+    if (pt_compat_is_enabled() &&
+        !pt_compat_process_has_live_array_entitlement(CFSTR("com.apple.developer.icloud-container-identifiers"))) {
+        if (completion != nil) {
+            void (^blk)(NSSet *, id, id, NSError *) = [completion copy];
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+                blk(nil, nil, nil, pt_compat_ck_not_authenticated_error());
+            });
+        }
+        return;
+    }
+    [self pm_ptc_nspcc_shareManagedObjects:managedObjects toShare:share completion:completion];
 }
 
 + (id)pm_ptc_kvs_defaultStore {
@@ -906,6 +1516,31 @@ static NSError *pt_compat_hk_unavailable_error(void) {
     [self pm_ptc_hk_getRequestStatusForAuthorizationToShareTypes:typesToShare readTypes:typesToRead completion:completion];
 }
 
+static id pt_compat_copy_block_from_sel_or_ivar(id target, const char *selName, const char *ivarName) {
+    if (target == nil) {
+        return nil;
+    }
+    if (selName != NULL) {
+        id blk = pt_compat_copy_block_for_selector(target, sel_registerName(selName));
+        if (blk != nil) {
+            return blk;
+        }
+    }
+    if (ivarName != NULL) {
+        Class cls = object_getClass(target);
+        Ivar iv = (cls != Nil) ? class_getInstanceVariable(cls, ivarName) : NULL;
+        const char *enc = (iv != NULL) ? ivar_getTypeEncoding(iv) : NULL;
+        if (iv != NULL && enc != NULL && pt_compat_strip_sig_qualifiers(enc)[0] == '@') {
+            id val = object_getIvar(target, iv);
+            Class blockCls = objc_getClass("NSBlock");
+            if (val != nil && blockCls != Nil && [val isKindOfClass:blockCls]) {
+                return [val copy];
+            }
+        }
+    }
+    return nil;
+}
+
 static void pt_compat_deliver_hk_query_unavailable_error(id query) {
     if (query == nil) {
         return;
@@ -913,17 +1548,26 @@ static void pt_compat_deliver_hk_query_unavailable_error(id query) {
     static const struct {
         const char *clsName;
         const char *selName;
+        const char *ivarName;
         int kind;
     } kHKQuerySpecs[] = {
-        { "HKSampleQuery", "resultHandler", 1 },
-        { "HKStatisticsQuery", "completionHandler", 1 },
-        { "HKStatisticsCollectionQuery", "initialResultsHandler", 1 },
-        { "HKAnchoredObjectQuery", "completionHandler", 2 },
-        { "HKObserverQuery", "updateHandler", 3 },
-        { "HKSourceQuery", "completionHandler", 1 },
-        { "HKCorrelationQuery", "completionHandler", 1 },
-        { "HKActivitySummaryQuery", "completionHandler", 1 },
-        { "HKDocumentQuery", "resultsHandler", 4 },
+        { "HKSampleQuery", "resultHandler", "_resultHandler", 1 },
+        { "HKStatisticsQuery", "completionHandler", "_completionHandler", 1 },
+        { "HKStatisticsCollectionQuery", "initialResultsHandler", "_initialResultsHandler", 1 },
+        { "HKAnchoredObjectQuery", "completionHandler", "_completionHandler", 2 },
+        { "HKObserverQuery", "updateHandler", "_updateHandler", 3 },
+        { "HKSourceQuery", "completionHandler", "_completionHandler", 1 },
+        { "HKCorrelationQuery", "completionHandler", "_completionHandler", 1 },
+        { "HKActivitySummaryQuery", "completionHandler", "_completionHandler", 1 },
+        { "HKDocumentQuery", "resultsHandler", "_resultsHandler", 4 },
+        { "HKWorkoutRouteQuery", "dataHandler", "_dataHandler", 4 },
+        { "HKQuantitySeriesSampleQuery", "quantityHandlerWithSample", "_quantityHandler", 6 },
+        { "HKQuantitySeriesSampleQuery", "quantityHandlerWithoutSample", "_seriesHandler", 7 },
+        { "HKHeartbeatSeriesQuery", NULL, "_bufferHandler", 4 },
+        { "HKElectrocardiogramQuery", NULL, "_sampleHandler", 1 },
+        { "HKVerifiableClinicalRecordQuery", NULL, "_resultsHandler", 1 },
+        { "HKWorkoutEffortRelationshipQuery", "resultsHandler", "_resultsHandler", 5 },
+        { "HKUserAnnotatedMedicationQuery", NULL, "_batchHandler", 4 },
     };
 
     id copiedBlk = nil;
@@ -931,9 +1575,12 @@ static void pt_compat_deliver_hk_query_unavailable_error(id query) {
     for (size_t i = 0; i < PS_ARRAY_COUNT(kHKQuerySpecs); i++) {
         Class cls = objc_getClass(kHKQuerySpecs[i].clsName);
         if (cls != Nil && [query isKindOfClass:cls]) {
-            copiedBlk = pt_compat_copy_block_for_selector(query, sel_registerName(kHKQuerySpecs[i].selName));
-            kind = kHKQuerySpecs[i].kind;
-            break;
+            copiedBlk = pt_compat_copy_block_from_sel_or_ivar(
+                query, kHKQuerySpecs[i].selName, kHKQuerySpecs[i].ivarName);
+            if (copiedBlk != nil) {
+                kind = kHKQuerySpecs[i].kind;
+                break;
+            }
         }
     }
     if (copiedBlk == nil && kind == 0) {
@@ -945,6 +1592,30 @@ static void pt_compat_deliver_hk_query_unavailable_error(id query) {
     if (copiedBlk == nil || kind == 0) {
         return;
     }
+    NSMethodSignature *blkSig = nil;
+    const char *rawSig = pt_compat_get_block_signature(copiedBlk);
+    if (rawSig != NULL) {
+        @try {
+            blkSig = [NSMethodSignature signatureWithObjCTypes:rawSig];
+        } @catch (NSException *exception) {
+            (void)exception;
+            blkSig = nil;
+        }
+    }
+    if (!pt_compat_sig_is_void_ret(blkSig)) {
+        return;
+    }
+    NSUInteger blkArgc = blkSig.numberOfArguments;
+    NSUInteger expectedArgc = 0;
+    if (kind == 1) expectedArgc = 4;
+    else if (kind == 2) expectedArgc = 6;
+    else if (kind == 3) expectedArgc = (blkArgc == 4 || blkArgc == 5) ? blkArgc : 0;
+    else if (kind == 4 || kind == 5) expectedArgc = 5;
+    else if (kind == 6) expectedArgc = 7;
+    else if (kind == 7) expectedArgc = 6;
+    if (expectedArgc == 0 || blkArgc != expectedArgc) {
+        return;
+    }
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
         NSError *err = pt_compat_hk_unavailable_error();
         if (kind == 1) {
@@ -952,24 +1623,19 @@ static void pt_compat_deliver_hk_query_unavailable_error(id query) {
         } else if (kind == 2) {
             ((void (^)(id, id, id, id, NSError *))copiedBlk)(query, nil, nil, nil, err);
         } else if (kind == 3) {
-            NSUInteger argc = 0;
-            const char *sig = pt_compat_get_block_signature(copiedBlk);
-            if (sig != NULL) {
-                @try {
-                    NSMethodSignature *ms = [NSMethodSignature signatureWithObjCTypes:sig];
-                    argc = ms != nil ? ms.numberOfArguments : 0;
-                } @catch (NSException *exception) {
-                    (void)exception;
-                    argc = 0;
-                }
-            }
-            if (argc == 4) {
+            if (blkArgc == 4) {
                 ((void (^)(id, void (^)(void), NSError *))copiedBlk)(query, ^{}, err);
             } else {
                 ((void (^)(id, NSSet *, void (^)(void), NSError *))copiedBlk)(query, nil, ^{}, err);
             }
         } else if (kind == 4) {
             ((void (^)(id, id, BOOL, NSError *))copiedBlk)(query, nil, YES, err);
+        } else if (kind == 5) {
+            ((void (^)(id, id, id, NSError *))copiedBlk)(query, nil, nil, err);
+        } else if (kind == 6) {
+            ((void (^)(id, id, id, id, BOOL, NSError *))copiedBlk)(query, nil, nil, nil, YES, err);
+        } else if (kind == 7) {
+            ((void (^)(id, id, id, BOOL, NSError *))copiedBlk)(query, nil, nil, YES, err);
         }
     });
 }
@@ -1018,6 +1684,246 @@ static void pt_compat_deliver_hk_query_unavailable_error(id query) {
     [self pm_ptc_hk_deleteObject:object withCompletion:completion];
 }
 
+- (BOOL)pm_ptc_hk_supportsHealthRecords {
+    if (pt_compat_is_enabled() &&
+        !pt_compat_process_has_live_entitlement(CFSTR("com.apple.developer.healthkit"))) {
+        return NO;
+    }
+    return [self pm_ptc_hk_supportsHealthRecords];
+}
+
+- (void)pm_ptc_hk_deleteObjects:(NSArray *)objects withCompletion:(void (^)(BOOL success, NSError *error))completion {
+    if (pt_compat_is_enabled() &&
+        !pt_compat_process_has_live_entitlement(CFSTR("com.apple.developer.healthkit"))) {
+        pt_compat_async_bool_err(completion, NO, pt_compat_hk_unavailable_error());
+        return;
+    }
+    [self pm_ptc_hk_deleteObjects:objects withCompletion:completion];
+}
+
+- (void)pm_ptc_hk_deleteObjectsOfType:(id)objectType
+                            predicate:(NSPredicate *)predicate
+                       withCompletion:(void (^)(BOOL success, NSUInteger deletedObjectCount, NSError *error))completion {
+    if (pt_compat_is_enabled() &&
+        !pt_compat_process_has_live_entitlement(CFSTR("com.apple.developer.healthkit"))) {
+        if (completion != nil) {
+            void (^blk)(BOOL, NSUInteger, NSError *) = [completion copy];
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+                blk(NO, 0U, pt_compat_hk_unavailable_error());
+            });
+        }
+        return;
+    }
+    [self pm_ptc_hk_deleteObjectsOfType:objectType predicate:predicate withCompletion:completion];
+}
+
+- (void)pm_ptc_hk_enableBackgroundDeliveryForType:(id)type
+                                        frequency:(NSInteger)frequency
+                                   withCompletion:(void (^)(BOOL success, NSError *error))completion {
+    if (pt_compat_is_enabled() &&
+        !pt_compat_process_has_live_entitlement(CFSTR("com.apple.developer.healthkit"))) {
+        pt_compat_async_bool_err(completion, NO, pt_compat_hk_unavailable_error());
+        return;
+    }
+    [self pm_ptc_hk_enableBackgroundDeliveryForType:type frequency:frequency withCompletion:completion];
+}
+
+- (void)pm_ptc_hk_disableBackgroundDeliveryForType:(id)type
+                                    withCompletion:(void (^)(BOOL success, NSError *error))completion {
+    if (pt_compat_is_enabled() &&
+        !pt_compat_process_has_live_entitlement(CFSTR("com.apple.developer.healthkit"))) {
+        pt_compat_async_bool_err(completion, NO, pt_compat_hk_unavailable_error());
+        return;
+    }
+    [self pm_ptc_hk_disableBackgroundDeliveryForType:type withCompletion:completion];
+}
+
+- (void)pm_ptc_hk_disableAllBackgroundDeliveryWithCompletion:(void (^)(BOOL success, NSError *error))completion {
+    if (pt_compat_is_enabled() &&
+        !pt_compat_process_has_live_entitlement(CFSTR("com.apple.developer.healthkit"))) {
+        pt_compat_async_bool_err(completion, NO, pt_compat_hk_unavailable_error());
+        return;
+    }
+    [self pm_ptc_hk_disableAllBackgroundDeliveryWithCompletion:completion];
+}
+
+- (void)pm_ptc_hk_requestPerObjectReadAuthorizationForType:(id)objectType
+                                                 predicate:(NSPredicate *)predicate
+                                                completion:(void (^)(BOOL success, NSError *error))completion {
+    if (pt_compat_is_enabled() &&
+        !pt_compat_process_has_live_entitlement(CFSTR("com.apple.developer.healthkit"))) {
+        pt_compat_async_bool_err(completion, NO, pt_compat_hk_unavailable_error());
+        return;
+    }
+    [self pm_ptc_hk_requestPerObjectReadAuthorizationForType:objectType predicate:predicate completion:completion];
+}
+
+- (void)pm_ptc_hk_handleAuthorizationForExtensionWithCompletion:(void (^)(BOOL success, NSError *error))completion {
+    if (pt_compat_is_enabled() &&
+        !pt_compat_process_has_live_entitlement(CFSTR("com.apple.developer.healthkit"))) {
+        pt_compat_async_bool_err(completion, NO, pt_compat_hk_unavailable_error());
+        return;
+    }
+    [self pm_ptc_hk_handleAuthorizationForExtensionWithCompletion:completion];
+}
+
+- (void)pm_ptc_hk_preferredUnitsForQuantityTypes:(NSSet *)quantityTypes
+                                      completion:(void (^)(NSDictionary *preferredUnits, NSError *error))completion {
+    if (pt_compat_is_enabled() &&
+        !pt_compat_process_has_live_entitlement(CFSTR("com.apple.developer.healthkit"))) {
+        pt_compat_async_obj_err(completion, @{}, pt_compat_hk_unavailable_error());
+        return;
+    }
+    [self pm_ptc_hk_preferredUnitsForQuantityTypes:quantityTypes completion:completion];
+}
+
+- (void)pm_ptc_hk_getEarliestAuthorizedSampleDateForTypes:(NSSet *)types
+                                                completion:(void (^)(NSDate *date, NSError *error))completion {
+    if (pt_compat_is_enabled() &&
+        !pt_compat_process_has_live_entitlement(CFSTR("com.apple.developer.healthkit"))) {
+        pt_compat_async_obj_err(completion, nil, pt_compat_hk_unavailable_error());
+        return;
+    }
+    [self pm_ptc_hk_getEarliestAuthorizedSampleDateForTypes:types completion:completion];
+}
+
+- (void)pm_ptc_hk_addSamples:(NSArray *)samples
+                   toWorkout:(id)workout
+                  completion:(void (^)(BOOL success, NSError *error))completion {
+    if (pt_compat_is_enabled() &&
+        !pt_compat_process_has_live_entitlement(CFSTR("com.apple.developer.healthkit"))) {
+        pt_compat_async_bool_err(completion, NO, pt_compat_hk_unavailable_error());
+        return;
+    }
+    [self pm_ptc_hk_addSamples:samples toWorkout:workout completion:completion];
+}
+
+- (void)pm_ptc_hk_startWatchAppWithWorkoutConfiguration:(id)workoutConfiguration
+                                             completion:(void (^)(BOOL success, NSError *error))completion {
+    if (pt_compat_is_enabled() &&
+        !pt_compat_process_has_live_entitlement(CFSTR("com.apple.developer.healthkit"))) {
+        pt_compat_async_bool_err(completion, NO, pt_compat_hk_unavailable_error());
+        return;
+    }
+    [self pm_ptc_hk_startWatchAppWithWorkoutConfiguration:workoutConfiguration completion:completion];
+}
+
+- (void)pm_ptc_hk_recalibrateEstimatesForSampleType:(id)sampleType
+                                             atDate:(NSDate *)date
+                                         completion:(void (^)(BOOL success, NSError *error))completion {
+    if (pt_compat_is_enabled() &&
+        !pt_compat_process_has_live_entitlement(CFSTR("com.apple.developer.healthkit"))) {
+        pt_compat_async_bool_err(completion, NO, pt_compat_hk_unavailable_error());
+        return;
+    }
+    [self pm_ptc_hk_recalibrateEstimatesForSampleType:sampleType atDate:date completion:completion];
+}
+
+- (void)pm_ptc_hk_relateWorkoutEffortSample:(id)sample
+                                withWorkout:(id)workout
+                                   activity:(id)activity
+                                 completion:(void (^)(BOOL success, NSError *error))completion {
+    if (pt_compat_is_enabled() &&
+        !pt_compat_process_has_live_entitlement(CFSTR("com.apple.developer.healthkit"))) {
+        pt_compat_async_bool_err(completion, NO, pt_compat_hk_unavailable_error());
+        return;
+    }
+    [self pm_ptc_hk_relateWorkoutEffortSample:sample withWorkout:workout activity:activity completion:completion];
+}
+
+- (void)pm_ptc_hk_unrelateWorkoutEffortSample:(id)sample
+                                  fromWorkout:(id)workout
+                                     activity:(id)activity
+                                   completion:(void (^)(BOOL success, NSError *error))completion {
+    if (pt_compat_is_enabled() &&
+        !pt_compat_process_has_live_entitlement(CFSTR("com.apple.developer.healthkit"))) {
+        pt_compat_async_bool_err(completion, NO, pt_compat_hk_unavailable_error());
+        return;
+    }
+    [self pm_ptc_hk_unrelateWorkoutEffortSample:sample fromWorkout:workout activity:activity completion:completion];
+}
+
+#define PT_HK_CHAR_ERR(selName) \
+    - (id)selName:(NSError **)error { \
+        if (pt_compat_is_enabled() && \
+            !pt_compat_process_has_live_entitlement(CFSTR("com.apple.developer.healthkit"))) { \
+            if (error != NULL) { \
+                *error = pt_compat_hk_unavailable_error(); \
+            } \
+            return nil; \
+        } \
+        return [self selName:error]; \
+    }
+
+PT_HK_CHAR_ERR(pm_ptc_hk_dateOfBirthWithError)
+PT_HK_CHAR_ERR(pm_ptc_hk_dateOfBirthComponentsWithError)
+PT_HK_CHAR_ERR(pm_ptc_hk_biologicalSexWithError)
+PT_HK_CHAR_ERR(pm_ptc_hk_bloodTypeWithError)
+PT_HK_CHAR_ERR(pm_ptc_hk_fitzpatrickSkinTypeWithError)
+PT_HK_CHAR_ERR(pm_ptc_hk_wheelchairUseWithError)
+PT_HK_CHAR_ERR(pm_ptc_hk_activityMoveModeWithError)
+#undef PT_HK_CHAR_ERR
+
+- (BOOL)pm_ptc_fm_evictUbiquitousItemAtURL:(NSURL *)url error:(NSError **)errorOut {
+    if (pt_compat_is_enabled() &&
+        !pt_compat_process_has_live_array_entitlement(CFSTR("com.apple.developer.ubiquity-container-identifiers"))) {
+        if (errorOut != NULL) {
+            *errorOut = [NSError errorWithDomain:NSCocoaErrorDomain code:3328 userInfo:nil];
+        }
+        return NO;
+    }
+    return [self pm_ptc_fm_evictUbiquitousItemAtURL:url error:errorOut];
+}
+
+- (NSURL *)pm_ptc_fm_URLForPublishingUbiquitousItemAtURL:(NSURL *)url
+                                          expirationDate:(NSDate **)outDate
+                                                   error:(NSError **)errorOut {
+    if (pt_compat_is_enabled() &&
+        !pt_compat_process_has_live_array_entitlement(CFSTR("com.apple.developer.ubiquity-container-identifiers"))) {
+        if (outDate != NULL) {
+            *outDate = nil;
+        }
+        if (errorOut != NULL) {
+            *errorOut = [NSError errorWithDomain:NSCocoaErrorDomain code:3328 userInfo:nil];
+        }
+        return nil;
+    }
+    return [self pm_ptc_fm_URLForPublishingUbiquitousItemAtURL:url expirationDate:outDate error:errorOut];
+}
+
+- (void)pm_ptc_fm_pauseSyncForUbiquitousItemAtURL:(NSURL *)url completionHandler:(void (^)(NSError *error))completion {
+    if (pt_compat_is_enabled() &&
+        !pt_compat_process_has_live_array_entitlement(CFSTR("com.apple.developer.ubiquity-container-identifiers"))) {
+        pt_compat_async_err(completion, [NSError errorWithDomain:NSCocoaErrorDomain code:3328 userInfo:nil]);
+        return;
+    }
+    [self pm_ptc_fm_pauseSyncForUbiquitousItemAtURL:url completionHandler:completion];
+}
+
+- (void)pm_ptc_fm_resumeSyncForUbiquitousItemAtURL:(NSURL *)url
+                                      withBehavior:(NSInteger)behavior
+                                 completionHandler:(void (^)(NSError *error))completion {
+    if (pt_compat_is_enabled() &&
+        !pt_compat_process_has_live_array_entitlement(CFSTR("com.apple.developer.ubiquity-container-identifiers"))) {
+        pt_compat_async_err(completion, [NSError errorWithDomain:NSCocoaErrorDomain code:3328 userInfo:nil]);
+        return;
+    }
+    [self pm_ptc_fm_resumeSyncForUbiquitousItemAtURL:url withBehavior:behavior completionHandler:completion];
+}
+
+- (void)pm_ptc_fm_uploadLocalVersionOfUbiquitousItemAtURL:(NSURL *)url
+                                 withConflictResolutionPolicy:(NSInteger)policy
+                                            completionHandler:(void (^)(id version, NSError *error))completion {
+    if (pt_compat_is_enabled() &&
+        !pt_compat_process_has_live_array_entitlement(CFSTR("com.apple.developer.ubiquity-container-identifiers"))) {
+        pt_compat_async_obj_err(completion, nil, [NSError errorWithDomain:NSCocoaErrorDomain code:3328 userInfo:nil]);
+        return;
+    }
+    [self pm_ptc_fm_uploadLocalVersionOfUbiquitousItemAtURL:url
+                                 withConflictResolutionPolicy:policy
+                                            completionHandler:completion];
+}
+
 - (void)pm_ptc_pk_setDesiredPushTypes:(NSSet *)desiredPushTypes {
     if (pt_compat_is_enabled() &&
         !pt_compat_process_has_live_entitlement(CFSTR("aps-environment"))) {
@@ -1046,6 +1952,28 @@ static void pt_compat_deliver_hk_query_unavailable_error(id query) {
     return [self pm_ptc_pk_pushTokenForType:type];
 }
 
+static BOOL pt_compat_bgt_identifier_permitted(NSArray *permitted, NSString *identifier) {
+    if (![permitted isKindOfClass:[NSArray class]] || identifier.length == 0) {
+        return NO;
+    }
+    for (id entry in permitted) {
+        if (![entry isKindOfClass:[NSString class]]) {
+            continue;
+        }
+        NSString *pat = (NSString *)entry;
+        if ([pat isEqualToString:identifier]) {
+            return YES;
+        }
+        if ([pat hasSuffix:@".*"] && pat.length > 2) {
+            NSString *prefix = [pat substringToIndex:pat.length - 1];
+            if ([identifier hasPrefix:prefix]) {
+                return YES;
+            }
+        }
+    }
+    return NO;
+}
+
 - (BOOL)pm_ptc_bgt_registerForTaskWithIdentifier:(NSString *)identifier
                                       usingQueue:(dispatch_queue_t)queue
                                    launchHandler:(void (^)(id task))launchHandler {
@@ -1054,7 +1982,7 @@ static void pt_compat_deliver_hk_query_unavailable_error(id query) {
             return NO;
         }
         NSArray *permitted = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"BGTaskSchedulerPermittedIdentifiers"];
-        if (![permitted isKindOfClass:[NSArray class]] || ![permitted containsObject:identifier]) {
+        if (!pt_compat_bgt_identifier_permitted(permitted, identifier)) {
             return NO;
         }
         @try {
@@ -1085,6 +2013,23 @@ static void pt_compat_deliver_hk_query_unavailable_error(id query) {
     return [self pm_ptc_bgt_submitTaskRequest:taskRequest error:error];
 }
 
+- (void)pm_ptc_bgt_submitTaskRequest:(id)taskRequest completionHandler:(void (^)(NSError *error))completionHandler {
+    if (pt_compat_is_enabled()) {
+        @try {
+            [self pm_ptc_bgt_submitTaskRequest:taskRequest completionHandler:completionHandler];
+        } @catch (NSException *exception) {
+            (void)exception;
+            NSError *err = pt_compat_make_error("BGTaskSchedulerErrorDomain",
+                                                @"BGTaskSchedulerErrorDomain",
+                                                1 /* BGTaskSchedulerErrorCodeUnavailable */,
+                                                @"Background task scheduling unavailable.");
+            pt_compat_async_err(completionHandler, err);
+        }
+        return;
+    }
+    [self pm_ptc_bgt_submitTaskRequest:taskRequest completionHandler:completionHandler];
+}
+
 @end
 
 #pragma mark - Installers
@@ -1094,13 +2039,28 @@ __attribute__((visibility("hidden"))) void ps_install_cloudkit_coredata_compat_i
         PS_HOOK_SPEC_CLS("defaultContainer", "pm_ptc_ck_defaultContainer"),
         PS_HOOK_SPEC_CLS("containerWithIdentifier:", "pm_ptc_ck_containerWithIdentifier:"),
     };
-    static const char *const kCKHidden[] = { "PTCompatCKContainer", "PTCompatCKDatabase" };
+    static const char *const kCKHidden[] = {
+        "PTCompatCKContainer", "PTCompatCKContainerImplementation",
+        "PTCompatCKDatabase", "PTCompatCKDatabaseImplementation"
+    };
     static const ps_dynamic_hook_spec_t kCDSpecs[] = {
         PS_HOOK_SPEC_INST("loadPersistentStoresWithCompletionHandler:", "pm_ptc_nspcc_loadPersistentStoresWithCompletionHandler:"),
         PS_HOOK_SPEC_INST("initializeCloudKitSchemaWithOptions:error:", "pm_ptc_nspcc_initializeCloudKitSchemaWithOptions:error:"),
+        PS_HOOK_SPEC_INST("acceptShareInvitationsFromMetadata:intoPersistentStore:completion:", "pm_ptc_nspcc_acceptShareInvitationsFromMetadata:intoPersistentStore:completion:"),
+        PS_HOOK_SPEC_INST("purgeObjectsAndRecordsInZoneWithID:inPersistentStore:completion:", "pm_ptc_nspcc_purgeObjectsAndRecordsInZoneWithID:inPersistentStore:completion:"),
+        PS_HOOK_SPEC_INST("persistUpdatedShare:inPersistentStore:completion:", "pm_ptc_nspcc_persistUpdatedShare:inPersistentStore:completion:"),
+        PS_HOOK_SPEC_INST("fetchParticipantsMatchingLookupInfos:intoPersistentStore:completion:", "pm_ptc_nspcc_fetchParticipantsMatchingLookupInfos:intoPersistentStore:completion:"),
+        PS_HOOK_SPEC_INST("fetchSharesMatchingObjectIDs:error:", "pm_ptc_nspcc_fetchSharesMatchingObjectIDs:error:"),
+        PS_HOOK_SPEC_INST("fetchSharesInPersistentStore:error:", "pm_ptc_nspcc_fetchSharesInPersistentStore:error:"),
+        PS_HOOK_SPEC_INST("shareManagedObjects:toShare:completion:", "pm_ptc_nspcc_shareManagedObjects:toShare:completion:"),
+    };
+    static const ps_dynamic_hook_spec_t kCDPSCSpecs[] = {
+        PS_HOOK_SPEC_INST("addPersistentStoreWithDescription:completionHandler:", "pm_ptc_npsc_addPersistentStoreWithDescription:completionHandler:"),
     };
     static const ps_dynamic_hook_spec_t kKVSSpecs[] = {
         PS_HOOK_SPEC_CLS("defaultStore", "pm_ptc_kvs_defaultStore"),
+        PS_HOOK_SPEC_CLS("additionalStoreWithIdentifier:", "pm_ptc_kvs_additionalStoreWithIdentifier:"),
+        PS_HOOK_SPEC_INST("initWithStoreIdentifier:type:", "pm_ptc_kvs_initWithStoreIdentifier:type:"),
     };
     static const char *const kKVSHidden[] = { "PTCompatUbiquitousKVS" };
     static const ps_dynamic_hook_spec_t kFMSpecs[] = {
@@ -1109,6 +2069,11 @@ __attribute__((visibility("hidden"))) void ps_install_cloudkit_coredata_compat_i
         PS_HOOK_SPEC_INST("isUbiquitousItemAtURL:", "pm_ptc_fm_isUbiquitousItemAtURL:"),
         PS_HOOK_SPEC_INST("setUbiquitous:itemAtURL:destinationURL:error:", "pm_ptc_fm_setUbiquitous:itemAtURL:destinationURL:error:"),
         PS_HOOK_SPEC_INST("startDownloadingUbiquitousItemAtURL:error:", "pm_ptc_fm_startDownloadingUbiquitousItemAtURL:error:"),
+        PS_HOOK_SPEC_INST("evictUbiquitousItemAtURL:error:", "pm_ptc_fm_evictUbiquitousItemAtURL:error:"),
+        PS_HOOK_SPEC_INST("URLForPublishingUbiquitousItemAtURL:expirationDate:error:", "pm_ptc_fm_URLForPublishingUbiquitousItemAtURL:expirationDate:error:"),
+        PS_HOOK_SPEC_INST("pauseSyncForUbiquitousItemAtURL:completionHandler:", "pm_ptc_fm_pauseSyncForUbiquitousItemAtURL:completionHandler:"),
+        PS_HOOK_SPEC_INST("resumeSyncForUbiquitousItemAtURL:withBehavior:completionHandler:", "pm_ptc_fm_resumeSyncForUbiquitousItemAtURL:withBehavior:completionHandler:"),
+        PS_HOOK_SPEC_INST("uploadLocalVersionOfUbiquitousItemAtURL:withConflictResolutionPolicy:completionHandler:", "pm_ptc_fm_uploadLocalVersionOfUbiquitousItemAtURL:withConflictResolutionPolicy:completionHandler:"),
     };
     static const ps_dynamic_hook_spec_t kHKSpecs[] = {
         PS_HOOK_SPEC_CLS("isHealthDataAvailable", "pm_ptc_hk_isHealthDataAvailable"),
@@ -1120,6 +2085,28 @@ __attribute__((visibility("hidden"))) void ps_install_cloudkit_coredata_compat_i
         PS_HOOK_SPEC_INST("saveObject:withCompletion:", "pm_ptc_hk_saveObject:withCompletion:"),
         PS_HOOK_SPEC_INST("saveObjects:withCompletion:", "pm_ptc_hk_saveObjects:withCompletion:"),
         PS_HOOK_SPEC_INST("deleteObject:withCompletion:", "pm_ptc_hk_deleteObject:withCompletion:"),
+        PS_HOOK_SPEC_INST("supportsHealthRecords", "pm_ptc_hk_supportsHealthRecords"),
+        PS_HOOK_SPEC_INST("deleteObjects:withCompletion:", "pm_ptc_hk_deleteObjects:withCompletion:"),
+        PS_HOOK_SPEC_INST("deleteObjectsOfType:predicate:withCompletion:", "pm_ptc_hk_deleteObjectsOfType:predicate:withCompletion:"),
+        PS_HOOK_SPEC_INST("enableBackgroundDeliveryForType:frequency:withCompletion:", "pm_ptc_hk_enableBackgroundDeliveryForType:frequency:withCompletion:"),
+        PS_HOOK_SPEC_INST("disableBackgroundDeliveryForType:withCompletion:", "pm_ptc_hk_disableBackgroundDeliveryForType:withCompletion:"),
+        PS_HOOK_SPEC_INST("disableAllBackgroundDeliveryWithCompletion:", "pm_ptc_hk_disableAllBackgroundDeliveryWithCompletion:"),
+        PS_HOOK_SPEC_INST("requestPerObjectReadAuthorizationForType:predicate:completion:", "pm_ptc_hk_requestPerObjectReadAuthorizationForType:predicate:completion:"),
+        PS_HOOK_SPEC_INST("handleAuthorizationForExtensionWithCompletion:", "pm_ptc_hk_handleAuthorizationForExtensionWithCompletion:"),
+        PS_HOOK_SPEC_INST("preferredUnitsForQuantityTypes:completion:", "pm_ptc_hk_preferredUnitsForQuantityTypes:completion:"),
+        PS_HOOK_SPEC_INST("getEarliestAuthorizedSampleDateForTypes:completion:", "pm_ptc_hk_getEarliestAuthorizedSampleDateForTypes:completion:"),
+        PS_HOOK_SPEC_INST("addSamples:toWorkout:completion:", "pm_ptc_hk_addSamples:toWorkout:completion:"),
+        PS_HOOK_SPEC_INST("startWatchAppWithWorkoutConfiguration:completion:", "pm_ptc_hk_startWatchAppWithWorkoutConfiguration:completion:"),
+        PS_HOOK_SPEC_INST("recalibrateEstimatesForSampleType:atDate:completion:", "pm_ptc_hk_recalibrateEstimatesForSampleType:atDate:completion:"),
+        PS_HOOK_SPEC_INST("relateWorkoutEffortSample:withWorkout:activity:completion:", "pm_ptc_hk_relateWorkoutEffortSample:withWorkout:activity:completion:"),
+        PS_HOOK_SPEC_INST("unrelateWorkoutEffortSample:fromWorkout:activity:completion:", "pm_ptc_hk_unrelateWorkoutEffortSample:fromWorkout:activity:completion:"),
+        PS_HOOK_SPEC_INST("dateOfBirthWithError:", "pm_ptc_hk_dateOfBirthWithError:"),
+        PS_HOOK_SPEC_INST("dateOfBirthComponentsWithError:", "pm_ptc_hk_dateOfBirthComponentsWithError:"),
+        PS_HOOK_SPEC_INST("biologicalSexWithError:", "pm_ptc_hk_biologicalSexWithError:"),
+        PS_HOOK_SPEC_INST("bloodTypeWithError:", "pm_ptc_hk_bloodTypeWithError:"),
+        PS_HOOK_SPEC_INST("fitzpatrickSkinTypeWithError:", "pm_ptc_hk_fitzpatrickSkinTypeWithError:"),
+        PS_HOOK_SPEC_INST("wheelchairUseWithError:", "pm_ptc_hk_wheelchairUseWithError:"),
+        PS_HOOK_SPEC_INST("activityMoveModeWithError:", "pm_ptc_hk_activityMoveModeWithError:"),
     };
     static const ps_dynamic_hook_spec_t kPKSpecs[] = {
         PS_HOOK_SPEC_INST("setDesiredPushTypes:", "pm_ptc_pk_setDesiredPushTypes:"),
@@ -1129,10 +2116,12 @@ __attribute__((visibility("hidden"))) void ps_install_cloudkit_coredata_compat_i
     static const ps_dynamic_hook_spec_t kBGTSpecs[] = {
         PS_HOOK_SPEC_INST("registerForTaskWithIdentifier:usingQueue:launchHandler:", "pm_ptc_bgt_registerForTaskWithIdentifier:usingQueue:launchHandler:"),
         PS_HOOK_SPEC_INST("submitTaskRequest:error:", "pm_ptc_bgt_submitTaskRequest:error:"),
+        PS_HOOK_SPEC_INST("submitTaskRequest:completionHandler:", "pm_ptc_bgt_submitTaskRequest:completionHandler:"),
     };
     static ps_dynamic_hook_group_t s_groups[] = {
         PS_HOOK_GROUP_HIDDEN("CKContainer", kCKSpecs, kCKHidden),
         PS_HOOK_GROUP("NSPersistentCloudKitContainer", kCDSpecs),
+        PS_HOOK_GROUP("NSPersistentStoreCoordinator", kCDPSCSpecs),
         PS_HOOK_GROUP_HIDDEN("NSUbiquitousKeyValueStore", kKVSSpecs, kKVSHidden),
         PS_HOOK_GROUP("NSFileManager", kFMSpecs),
         PS_HOOK_GROUP("HKHealthStore", kHKSpecs),
@@ -1151,7 +2140,11 @@ __attribute__((visibility("hidden"))) void ps_install_framework_compat_hooks_if_
 }
 
 __attribute__((visibility("hidden"))) void ps_notify_compat_image_loaded(void) {
-    if (pt_compat_hooks_are_ready()) {
-        ps_install_framework_compat_hooks_if_loaded();
+    static _Thread_local bool s_in_compat_notify = false;
+    if (s_in_compat_notify || !pt_compat_hooks_are_ready()) {
+        return;
     }
+    s_in_compat_notify = true;
+    ps_install_framework_compat_hooks_if_loaded();
+    s_in_compat_notify = false;
 }

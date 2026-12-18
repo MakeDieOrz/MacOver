@@ -20,6 +20,7 @@ static _Thread_local bool s_tls_in_trace = false;
 
 void pt_debug_trace_mark_ready(void) {
     atomic_store_explicit(&s_pt_debug_trace_ready, true, memory_order_release);
+    (void)pt_debug_trace_is_enabled();
 }
 
 bool pt_debug_trace_is_enabled(void) {

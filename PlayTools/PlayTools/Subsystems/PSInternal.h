@@ -390,6 +390,7 @@ __attribute__((visibility("hidden"))) BOOL pt_virtual_location_get_current_with_
     double *outVAcc,
     double *outSpeed,
     double *outCourse);
+__attribute__((visibility("hidden"))) BOOL pt_virtual_location_get_anchor_generation(uint64_t *outGen);
 
 // PTVirtualCameraFeed exports
 __attribute__((visibility("hidden"))) BOOL pt_vcam_feed_is_enabled_for_position(NSInteger position);
@@ -502,5 +503,10 @@ __attribute__((visibility("hidden"))) void ps_install_custom_input_view_host(voi
 __attribute__((visibility("hidden"))) void ps_install_framework_compat_hooks_if_loaded(void);
 __attribute__((visibility("hidden"))) void ps_notify_compat_image_loaded(void);
 __attribute__((visibility("hidden"))) void pt_compat_mark_hooks_ready(void);
+
+// PTCoreMotionVirtualizer exports
+__attribute__((visibility("hidden"))) BOOL pt_cm_get_current_heading_and_mag(
+    double *outMagHeadingDeg, double *outAccuracyDeg,
+    double *outMagX, double *outMagY, double *outMagZ);
 
 #endif /* PSInternal_h */

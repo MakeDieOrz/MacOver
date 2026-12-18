@@ -163,6 +163,12 @@ static void pt_sanitize_legacy_user64_statfs_in_place(pt_user64_statfs_t *entry,
                                              entry->f_mntfromname,
                                              sizeof(entry->f_mntfromname),
                                              caller);
+        if (pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(caller)) {
+            entry->f_owner = pt_map_spoofed_uid(entry->f_owner);
+#ifdef MNT_DONTBROWSE
+            entry->f_flags &= ~(int64_t)MNT_DONTBROWSE;
+#endif
+        }
     }
 }
 
@@ -170,6 +176,12 @@ __attribute__((visibility("hidden"))) void pt_sanitize_legacy_user64_stat_in_pla
     if (ub == NULL || !pt_is_valid_user_pointer(ub) ||
         !pt_is_bypass_enabled() || pt_is_effective_system_or_playtools_caller(caller)) {
         return;
+    }
+    uint32_t u = 0;
+    memcpy(&u, (const uint8_t *)ub + offsetof(pt_user64_stat_t, st_uid), sizeof(u));
+    uint32_t mu = (uint32_t)pt_map_spoofed_uid((uid_t)u);
+    if (mu != u) {
+        memcpy((uint8_t *)ub + offsetof(pt_user64_stat_t, st_uid), &mu, sizeof(mu));
     }
     uint32_t g = 0;
     memcpy(&g, (const uint8_t *)ub + offsetof(pt_user64_stat_t, st_gid), sizeof(g));
@@ -221,18 +233,18 @@ __attribute__((visibility("hidden"))) void pt_copy_stat64_to_legacy_user64_stat(
 __attribute__((visibility("hidden")))
 bool pt_syscall_is_intercepted(int number) {
     static const uint16_t kInterceptedSyscalls[] = {
-          2,   4,   5,   6,   9,  10,  12,  13,  15,  16,  18,  26,  27,  28,  29,  30,
-         31,  32,  33,  34,  37,  39,  41,  43,  47,  49,  54,  57,  58,  59,  66,  79,
-         90,  92,  98, 104, 121, 128, 133, 136, 137, 138, 142, 149, 151, 154, 157, 158,
-        169, 170, 188, 189, 190, 191, 192, 194, 196, 200, 202, 214, 216, 217, 218, 220,
-        221, 222, 223, 225, 228, 229, 234, 235, 236, 237, 238, 239, 240, 241, 244, 274,
-        277, 279, 280, 281, 282, 284, 292, 310, 336, 338, 339, 340, 341, 342, 343, 344,
-        345, 346, 347, 348, 349, 353, 357, 363, 364, 369, 374, 375, 380, 381, 397, 398,
-        399, 401, 402, 403, 404, 406, 409, 412, 413, 415, 425, 426, 427, 441, 442, 447,
-        461, 462, 463, 464, 465, 466, 467, 468, 469, 470, 471, 472, 473, 474, 475, 476,
-        479, 483, 484, 488, 517, 524, 534, 538, 539, 545, 551,
+          2,   4,   5,   6,   9,  10,  12,  13,  15,  16,  18,  24,  25,  26,  27,  28,
+         29,  30,  31,  32,  33,  34,  37,  39,  41,  43,  47,  49,  54,  57,  58,  59,
+         66,  79,  90,  92,  98, 104, 121, 128, 133, 136, 137, 138, 142, 149, 151, 154,
+        157, 158, 169, 170, 188, 189, 190, 191, 192, 194, 196, 200, 202, 214, 216, 217,
+        218, 220, 221, 222, 223, 225, 228, 229, 234, 235, 236, 237, 238, 239, 240, 241,
+        244, 274, 277, 279, 280, 281, 282, 284, 292, 310, 336, 338, 339, 340, 341, 342,
+        343, 344, 345, 346, 347, 348, 349, 353, 357, 363, 364, 369, 374, 375, 380, 381,
+        397, 398, 399, 401, 402, 403, 404, 406, 409, 412, 413, 415, 425, 426, 427, 441,
+        442, 447, 461, 462, 463, 464, 465, 466, 467, 468, 469, 470, 471, 472, 473, 474,
+        475, 476, 479, 483, 484, 488, 517, 524, 534, 538, 539, 545, 551,
     };
-    _Static_assert(sizeof(kInterceptedSyscalls) / sizeof(kInterceptedSyscalls[0]) == 155,
+    _Static_assert(sizeof(kInterceptedSyscalls) / sizeof(kInterceptedSyscalls[0]) == 157,
                    "intercepted syscall table count mismatch");
     if (number < 0 || number > 551) {
         return false;
@@ -265,7 +277,12 @@ static intptr_t pt_dispatch_legacy_stat_syscall(int number,
                                                    &resolved, &virtual_anc) != 0) {
         return -1;
     }
-    if (virtual_anc) {
+    BOOL is_sysver = (!virtual_anc &&
+                      resolved != NULL &&
+                      pt_is_bypass_enabled() &&
+                      !pt_is_effective_system_or_playtools_caller(caller) &&
+                      pt_is_synth_system_version_path(resolved));
+    if (virtual_anc || is_sysver) {
         if (ub == NULL || !pt_is_valid_user_pointer(ub)) {
             errno = EFAULT;
             return -1;
@@ -276,6 +293,9 @@ static intptr_t pt_dispatch_legacy_stat_syscall(int number,
             ? pt_fs_fstatat_with_caller(fd, path, &st64, flag, caller)
             : pt_fs_stat_with_caller(path, &st64, number == 188, caller);
         if (sr == 0) {
+            if (is_sysver) {
+                pt_normalize_synth_sysver_stat(&st64);
+            }
             pt_copy_stat64_to_legacy_user64_stat(&st64, ub);
         }
         return (intptr_t)sr;
@@ -458,13 +478,18 @@ intptr_t pt_syscall_dispatch_with_caller(int number,
         case 157: { // SYS_statfs (legacy 336B user64_statfs ABI)
             char vbuf[PATH_MAX];
             const char *resolved = NULL;
+            BOOL is_sysver = NO;
             if (pt_fs_prepare_statfs_path_with_caller((const char *)(uintptr_t)args[0], caller,
-                                                      vbuf, sizeof(vbuf), &resolved) != 0) {
+                                                      vbuf, sizeof(vbuf), &resolved, &is_sysver) != 0) {
                 return -1;
             }
             intptr_t r = pt_orig_syscall(157, (uintptr_t)resolved, args[1], 0, 0, 0, 0, 0, 0);
             if (r == 0 && args[1] != 0 && pt_is_valid_user_pointer((const void *)(uintptr_t)args[1])) {
-                pt_sanitize_legacy_user64_statfs_in_place((pt_user64_statfs_t *)(uintptr_t)args[1], caller);
+                pt_user64_statfs_t *sbuf = (pt_user64_statfs_t *)(uintptr_t)args[1];
+                pt_sanitize_legacy_user64_statfs_in_place(sbuf, caller);
+                if (is_sysver) {
+                    sbuf->f_flags |= (int64_t)(MNT_RDONLY | MNT_ROOTFS);
+                }
             }
             return r;
         }
@@ -472,9 +497,26 @@ intptr_t pt_syscall_dispatch_with_caller(int number,
             return (intptr_t)pt_fs_statfs_with_caller((const char *)(uintptr_t)args[0],
                                                       (struct statfs *)(uintptr_t)args[1], caller);
         case 158: { // SYS_fstatfs (legacy 336B user64_statfs ABI)
-            if (pt_fd_is_sensitive((int)args[0], caller)) {
+            int fd = (int)args[0];
+            if (pt_fd_is_sensitive(fd, caller)) {
                 errno = EBADF;
                 return -1;
+            }
+            if (pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(caller) &&
+                args[1] != 0 && pt_is_valid_user_pointer((const void *)(uintptr_t)args[1])) {
+                struct stat fst;
+                int saved_errno = errno;
+                if (fstat(fd, &fst) == 0 && pt_is_synth_system_version_stat(fst.st_dev, fst.st_ino)) {
+                    intptr_t r_root = pt_orig_syscall(157, (uintptr_t)"/", args[1], 0, 0, 0, 0, 0, 0);
+                    if (r_root == 0) {
+                        pt_user64_statfs_t *sbuf = (pt_user64_statfs_t *)(uintptr_t)args[1];
+                        pt_sanitize_legacy_user64_statfs_in_place(sbuf, caller);
+                        sbuf->f_flags |= (int64_t)(MNT_RDONLY | MNT_ROOTFS);
+                        errno = saved_errno;
+                    }
+                    return r_root;
+                }
+                errno = saved_errno;
             }
             intptr_t r = pt_orig_syscall(158, args[0], args[1], 0, 0, 0, 0, 0, 0);
             if (r == 0 && args[1] != 0 && pt_is_valid_user_pointer((const void *)(uintptr_t)args[1])) {
@@ -550,6 +592,18 @@ intptr_t pt_syscall_dispatch_with_caller(int number,
             }
             intptr_t r = pt_orig_syscall(189, (uintptr_t)fd, (uintptr_t)ub, 0, 0, 0, 0, 0, 0);
             if (r == 0) {
+                if (pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(caller) &&
+                    ub != NULL && pt_is_valid_user_pointer(ub)) {
+                    struct stat st64;
+                    int saved_errno = errno;
+                    if (fstat(fd, &st64) == 0 && pt_is_synth_system_version_stat(st64.st_dev, st64.st_ino)) {
+                        pt_normalize_synth_sysver_stat(&st64);
+                        pt_copy_stat64_to_legacy_user64_stat(&st64, ub);
+                        errno = saved_errno;
+                        return 0;
+                    }
+                    errno = saved_errno;
+                }
                 pt_sanitize_legacy_user64_stat_in_place(ub, caller);
             }
             return r;
@@ -575,8 +629,12 @@ intptr_t pt_syscall_dispatch_with_caller(int number,
                                                          (unsigned int)args[4], (void *)(uintptr_t)args[5], caller);
         case 353: // SYS_getauid
             return (intptr_t)pt_getauid_with_caller((void *)(uintptr_t)args[0], caller);
+        case 355: // old SYS_getaudit
+            return (intptr_t)pt_getaudit_with_caller((void *)(uintptr_t)args[0], caller);
         case 357: // SYS_getaudit_addr
             return (intptr_t)pt_getaudit_addr_with_caller((void *)(uintptr_t)args[0], (int)args[1], caller);
+        case 428: // SYS_audit_session_self
+            return (intptr_t)pt_audit_session_self_with_caller(caller);
         case 462: // SYS_clonefileat
             return (intptr_t)pt_fs_clonefileat_with_caller((int)args[0], (const char *)(uintptr_t)args[1],
                                                             (int)args[2], (const char *)(uintptr_t)args[3],
@@ -652,6 +710,7 @@ intptr_t pt_syscall_dispatch_with_caller(int number,
             }
             intptr_t r = pt_orig_syscall(number, args[0], args[1], 0, 0, 0, 0, 0, 0);
             if (r == 0) {
+                pt_fs_notify_dir_fd_changed(fd);
                 pt_network_notify_fd_close(fd);
             }
             return r;
@@ -671,7 +730,11 @@ intptr_t pt_syscall_dispatch_with_caller(int number,
             intptr_t r = pt_orig_syscall(number, args[0], args[1], (number == 149) ? args[2] : 0, 0, 0, 0, 0, 0);
             if (r >= 0) {
                 if (number != 41 && newfd >= 0 && newfd != oldfd) {
+                    pt_fs_notify_dir_fd_changed(newfd);
                     pt_network_notify_fd_close(newfd);
+                }
+                if ((int)r != oldfd) {
+                    pt_fs_notify_dir_fd_changed((int)r);
                 }
                 pt_network_notify_fd_dup(oldfd, (int)r);
             }
@@ -778,6 +841,16 @@ intptr_t pt_syscall_dispatch_with_caller(int number,
                     errno = ESRCH;
                     return -1;
                 }
+            }
+            break;
+        case 24: // SYS_getuid
+            if (pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(caller)) {
+                return (intptr_t)pt_getuid_with_caller(caller);
+            }
+            break;
+        case 25: // SYS_geteuid
+            if (pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(caller)) {
+                return (intptr_t)pt_geteuid_with_caller(caller);
             }
             break;
         case 39: // SYS_getppid
@@ -1030,6 +1103,18 @@ static intptr_t pt_syscall(int number, ...) {
 #endif
 
 typedef struct {
+    bool active;
+    bool is_thread;
+    bool is_swap;
+    mach_port_t target_port;
+    exception_mask_t orig_mask;
+    mach_port_t new_port;
+    exception_behavior_t behavior;
+    thread_state_flavor_t flavor;
+    bool patched;
+} PTMIGPendingBP;
+
+typedef struct {
     int req_id;
     mach_port_t target_port;
     uint64_t addr;
@@ -1039,6 +1124,7 @@ typedef struct {
     uint32_t region_info_cnt;
     uint32_t list_count;
     uint64_t list_addrs[VM_MAP_ENTRY_MAX];
+    PTMIGPendingBP pending_bp;
 } PTMIGVMMeta;
 
 typedef struct {
@@ -1069,6 +1155,7 @@ static void pt_mig_vm_meta_copy(PTMIGVMMeta *dst, const PTMIGVMMeta *src) {
     if (src->list_count > 0U && src->list_count <= VM_MAP_ENTRY_MAX) {
         memcpy(dst->list_addrs, src->list_addrs, (size_t)src->list_count * sizeof(uint64_t));
     }
+    dst->pending_bp = src->pending_bp;
 }
 
 static BOOL pt_is_tracked_mig_req_id(int req_id) {
@@ -1084,12 +1171,22 @@ static BOOL pt_is_tracked_mig_req_id(int req_id) {
     }
 }
 
+static bool pt_mig_ring_lock_acquire(void) {
+    if (pt_other_threads_may_be_suspended()) {
+        return os_unfair_lock_trylock(&s_mig_req_ring_lock);
+    }
+    os_unfair_lock_lock(&s_mig_req_ring_lock);
+    return true;
+}
+
 static void pt_mig_ring_push(mach_port_t reply_port, int req_id, int32_t req_flavor, bool target_is_self) {
     if (reply_port == MACH_PORT_NULL || !target_is_self || !pt_is_tracked_mig_req_id(req_id)) {
         return;
     }
     bool has_tls = (s_tls_mig_vm_meta.req_id == req_id);
-    os_unfair_lock_lock(&s_mig_req_ring_lock);
+    if (!pt_mig_ring_lock_acquire()) {
+        return;
+    }
     PTMIGPendingRequest *entry = NULL;
     for (uint32_t i = 0; i < PT_MIG_REQ_RING_SIZE; i++) {
         if (s_mig_req_ring[i].valid && s_mig_req_ring[i].reply_port == reply_port) {
@@ -1127,7 +1224,9 @@ static bool pt_mig_ring_pop(mach_port_t reply_port,
         atomic_load_explicit(&s_mig_req_ring_active_count, memory_order_acquire) == 0U) {
         return false;
     }
-    os_unfair_lock_lock(&s_mig_req_ring_lock);
+    if (!pt_mig_ring_lock_acquire()) {
+        return false;
+    }
     for (uint32_t i = 0; i < PT_MIG_REQ_RING_SIZE; i++) {
         if (s_mig_req_ring[i].valid && s_mig_req_ring[i].reply_port == reply_port) {
             if (out_req_id != NULL) {
@@ -1157,7 +1256,9 @@ static void pt_mig_ring_erase(mach_port_t reply_port, int req_id, int32_t req_fl
         atomic_load_explicit(&s_mig_req_ring_active_count, memory_order_acquire) == 0U) {
         return;
     }
-    os_unfair_lock_lock(&s_mig_req_ring_lock);
+    if (!pt_mig_ring_lock_acquire()) {
+        return;
+    }
     for (uint32_t i = 0; i < PT_MIG_REQ_RING_SIZE; i++) {
         if (s_mig_req_ring[i].valid &&
             s_mig_req_ring[i].reply_port == reply_port &&
@@ -1183,7 +1284,9 @@ bool pt_mig_has_pending_reply_port(mach_port_t reply_port) {
         return false;
     }
     bool found = false;
-    os_unfair_lock_lock(&s_mig_req_ring_lock);
+    if (!pt_mig_ring_lock_acquire()) {
+        return false;
+    }
     for (uint32_t i = 0; i < PT_MIG_REQ_RING_SIZE; i++) {
         if (s_mig_req_ring[i].valid && s_mig_req_ring[i].reply_port == reply_port) {
             found = true;
@@ -1205,6 +1308,7 @@ static bool pt_extract_mig_request_meta(void *req_buf,
                                         bool *out_patched_exc_mask) {
     s_tls_mig_vm_meta.req_id = 0;
     s_tls_mig_vm_meta.list_count = 0U;
+    memset(&s_tls_mig_vm_meta.pending_bp, 0, sizeof(s_tls_mig_vm_meta.pending_bp));
     if (out_orig_exc_mask != NULL) {
         *out_orig_exc_mask = 0;
     }
@@ -1221,7 +1325,10 @@ static bool pt_extract_mig_request_meta(void *req_buf,
     if (req_id == 3413 || req_id == 3415 || req_id == 3613 || req_id == 3615) {
         if (send_size < sizeof(mach_msg_header_t)) return false;
         BOOL is_thread = (req_id == 3613 || req_id == 3615);
+        BOOL is_swap = (req_id == 3415 || req_id == 3615);
         target_self = is_thread ? (remote_port != MACH_PORT_NULL) : (remote_port == mach_task_self());
+        s_tls_mig_vm_meta.req_id = req_id;
+        s_tls_mig_vm_meta.target_port = remote_port;
         if (target_self && is_complex && send_size >= 60U) {
             uint8_t *bytes = (uint8_t *)req_buf;
             mach_msg_port_descriptor_t port_desc;
@@ -1233,22 +1340,32 @@ static bool pt_extract_mig_request_meta(void *req_buf,
             memcpy(&behavior, bytes + 52U, sizeof(behavior));
             memcpy(&exc_flavor, bytes + 56U, sizeof(exc_flavor));
             if ((orig_mask & EXC_MASK_BREAKPOINT) != 0 &&
-                port_desc.type == MACH_MSG_PORT_DESCRIPTOR &&
-                pt_svc_record_bp_handler_from_mig(is_thread, remote_port, orig_mask, port_desc.name, behavior, exc_flavor)) {
+                port_desc.type == MACH_MSG_PORT_DESCRIPTOR) {
                 exception_mask_t filtered = orig_mask & ~((exception_mask_t)EXC_MASK_BREAKPOINT);
                 memcpy(bytes + 48U, &filtered, sizeof(filtered));
+                s_tls_mig_vm_meta.pending_bp = (PTMIGPendingBP){
+                    .active = true,
+                    .is_thread = is_thread,
+                    .is_swap = is_swap,
+                    .target_port = remote_port,
+                    .orig_mask = orig_mask,
+                    .new_port = port_desc.name,
+                    .behavior = behavior,
+                    .flavor = exc_flavor,
+                    .patched = true,
+                };
                 if (out_orig_exc_mask != NULL) *out_orig_exc_mask = orig_mask;
                 if (out_patched_exc_mask != NULL) *out_patched_exc_mask = true;
             }
         }
-        result = (req_id == 3415 || req_id == 3615);
+        result = is_swap || (req_id == 3413 || req_id == 3613);
         goto finish;
     }
     if (is_complex) {
         return false;
     }
     const size_t body_off = sizeof(mach_msg_header_t) + sizeof(NDR_record_t);
-    if (req_id == 201 || req_id == 3402 || req_id == 3614 || req_id == 3460 || req_id == 3630) {
+    if (req_id == 201 || req_id == 3402 || req_id == 3414 || req_id == 3614 || req_id == 3460 || req_id == 3630) {
         if (send_size < sizeof(mach_msg_header_t)) return false;
         s_tls_mig_vm_meta.req_id = req_id;
         s_tls_mig_vm_meta.target_port = remote_port;
@@ -1474,14 +1591,37 @@ static void pt_sanitize_mig_task_threads_reply(void *rcv_buf, size_t usable_byte
     }
 }
 
-static void pt_sanitize_mig_exception_ports_reply(void *rcv_buf, size_t usable_bytes) {
+static void pt_sanitize_mig_exception_ports_reply(void *rcv_buf,
+                                                  size_t usable_bytes,
+                                                  BOOL is_thread,
+                                                  mach_port_t target_port,
+                                                  BOOL has_override_prev,
+                                                  mach_port_t override_prev_port,
+                                                  exception_mask_t override_prev_mask,
+                                                  exception_behavior_t override_prev_beh,
+                                                  thread_state_flavor_t override_prev_flavor) {
     mach_port_t svc_port = MACH_PORT_NULL;
     mach_port_t saved_port = MACH_PORT_NULL;
     exception_mask_t saved_mask = 0;
     exception_behavior_t saved_beh = 0;
     thread_state_flavor_t saved_flavor = 0;
-    if (!pt_svc_get_redaction_info(&svc_port, &saved_port, &saved_mask, &saved_beh, &saved_flavor)) {
+    if (!pt_svc_get_redaction_info_for_target(is_thread,
+                                              target_port,
+                                              &svc_port,
+                                              has_override_prev ? NULL : &saved_port,
+                                              has_override_prev ? NULL : &saved_mask,
+                                              has_override_prev ? NULL : &saved_beh,
+                                              has_override_prev ? NULL : &saved_flavor)) {
+        if (has_override_prev && MACH_PORT_VALID(override_prev_port)) {
+            mach_port_deallocate(mach_task_self(), override_prev_port);
+        }
         return;
+    }
+    if (has_override_prev) {
+        saved_port = override_prev_port;
+        saved_mask = override_prev_mask;
+        saved_beh = override_prev_beh;
+        saved_flavor = override_prev_flavor;
     }
     BOOL consumed_saved_port = NO;
     const size_t body_off = sizeof(mach_msg_header_t);
@@ -1838,8 +1978,8 @@ static void pt_sanitize_mig_reply_if_needed(void *rcv_buf,
     const mach_msg_header_t *hdr = (const mach_msg_header_t *)rcv_buf;
     int reply_id = hdr->msgh_id;
     bool is_simple_reply = (reply_id == 300 || reply_id == 301 || reply_id == 316 ||
-                            reply_id == 319 || reply_id == 3505 || reply_id == 3560 ||
-                            reply_id == 3703 || reply_id == 3712 || reply_id == 3730 ||
+                            reply_id == 319 || reply_id == 3505 || reply_id == 3513 || reply_id == 3560 ||
+                            reply_id == 3703 || reply_id == 3712 || reply_id == 3713 || reply_id == 3730 ||
                             reply_id == 3906 || reply_id == 3908 || reply_id == 3909 || reply_id == 3922 ||
                             reply_id == 4905 || reply_id == 4907 || reply_id == 4908 || reply_id == 4915);
     bool is_complex_reply = (reply_id == 304 || reply_id == 3502 || reply_id == 3514 ||
@@ -1881,10 +2021,45 @@ static void pt_sanitize_mig_reply_if_needed(void *rcv_buf,
         } else if (reply_id == 3502 && req_id == 3402) {
             pt_sanitize_mig_task_threads_reply(rcv_buf, usable_bytes);
         } else if ((reply_id == 3514 && req_id == 3414) ||
-                   (reply_id == 3515 && req_id == 3415) ||
-                   (reply_id == 3714 && req_id == 3614) ||
+                   (reply_id == 3714 && req_id == 3614)) {
+            pt_sanitize_mig_exception_ports_reply(rcv_buf,
+                                                  usable_bytes,
+                                                  (reply_id == 3714),
+                                                  vm_meta.target_port,
+                                                  NO,
+                                                  MACH_PORT_NULL,
+                                                  0,
+                                                  0,
+                                                  0);
+        } else if ((reply_id == 3515 && req_id == 3415) ||
                    (reply_id == 3715 && req_id == 3615)) {
-            pt_sanitize_mig_exception_ports_reply(rcv_buf, usable_bytes);
+            mach_port_t prev_port = MACH_PORT_NULL;
+            exception_mask_t prev_mask = 0;
+            exception_behavior_t prev_beh = 0;
+            thread_state_flavor_t prev_flavor = 0;
+            BOOL has_prev = NO;
+            if (vm_meta.pending_bp.active) {
+                has_prev = pt_svc_commit_bp_handler_from_mig(vm_meta.pending_bp.is_thread,
+                                                             vm_meta.pending_bp.target_port,
+                                                             vm_meta.pending_bp.orig_mask,
+                                                             vm_meta.pending_bp.new_port,
+                                                             vm_meta.pending_bp.behavior,
+                                                             vm_meta.pending_bp.flavor,
+                                                             YES,
+                                                             &prev_port,
+                                                             &prev_mask,
+                                                             &prev_beh,
+                                                             &prev_flavor);
+            }
+            pt_sanitize_mig_exception_ports_reply(rcv_buf,
+                                                  usable_bytes,
+                                                  (reply_id == 3715),
+                                                  vm_meta.target_port,
+                                                  has_prev,
+                                                  prev_port,
+                                                  prev_mask,
+                                                  prev_beh,
+                                                  prev_flavor);
         } else if ((reply_id == 4904 && req_id == 4804) ||
                    (reply_id == 3905 && req_id == 3805)) {
             pt_sanitize_mig_vm_read_reply(rcv_buf, usable_bytes, vm_meta.addr);
@@ -1914,6 +2089,22 @@ static void pt_sanitize_mig_reply_if_needed(void *rcv_buf,
         return;
     }
 
+    if ((reply_id == 3513 && req_id == 3413) || (reply_id == 3713 && req_id == 3613)) {
+        if (target_is_self && vm_meta.pending_bp.active) {
+            (void)pt_svc_commit_bp_handler_from_mig(vm_meta.pending_bp.is_thread,
+                                                    vm_meta.pending_bp.target_port,
+                                                    vm_meta.pending_bp.orig_mask,
+                                                    vm_meta.pending_bp.new_port,
+                                                    vm_meta.pending_bp.behavior,
+                                                    vm_meta.pending_bp.flavor,
+                                                    NO,
+                                                    NULL,
+                                                    NULL,
+                                                    NULL,
+                                                    NULL);
+        }
+        return;
+    }
     if ((reply_id == 3560 && req_id == 3460) || (reply_id == 3730 && req_id == 3630)) {
         if (target_is_self) {
             pt_sanitize_mig_exc_ports_info_reply(rcv_buf, usable_bytes, reply_id == 3730, vm_meta.target_port);
@@ -1989,9 +2180,10 @@ static void pt_sanitize_mig_reply_if_needed(void *rcv_buf,
         PT_SANITIZE_MIG_PAYLOAD(host_preferred_user_arch_data_t, pt_sanitize_host_preferred_user_arch_buf(&_loc, _cb));
     } else if (reply_id == 316 && req_id == 216 && req_flavor == HOST_VM_INFO) {
         PT_SANITIZE_MIG_PAYLOAD(vm_statistics_data_t, pt_sanitize_host_vm_info_buf(&_loc, _cb));
-    } else if (reply_id == 319 && req_id == 219 &&
-               (req_flavor == HOST_VM_INFO64 || req_flavor == HOST_VM_INFO)) {
-        PT_SANITIZE_MIG_PAYLOAD(vm_statistics64_data_t, pt_sanitize_host_vm_info64_buf(&_loc, _cb, req_flavor == HOST_VM_INFO64));
+    } else if (reply_id == 319 && req_id == 219 && req_flavor == HOST_VM_INFO64) {
+        PT_SANITIZE_MIG_PAYLOAD(vm_statistics64_data_t, pt_sanitize_host_vm_info64_buf(&_loc, _cb, YES));
+    } else if (reply_id == 319 && req_id == 219 && req_flavor == HOST_VM_INFO) {
+        PT_SANITIZE_MIG_PAYLOAD(vm_statistics_data_t, pt_sanitize_host_vm_info_buf(&_loc, _cb));
     } else if (reply_id == 3505 && target_is_self && req_id == 3405) {
         if (req_flavor == TASK_VM_INFO || req_flavor == TASK_VM_INFO_PURGEABLE) {
             pt_shield_hit(PT_SHIELD_MIG_TASK_VM_JETSAM);
@@ -2062,6 +2254,35 @@ bool pt_mig_prepare_trap_request(void *req_buf,
 }
 
 __attribute__((visibility("hidden")))
+void pt_mig_finish_trap_reply_ex(void *send_buf,
+                                 void *rcv_buf,
+                                 size_t rcv_cap,
+                                 mach_port_t rcv_name,
+                                 bool sending,
+                                 bool receiving,
+                                 bool had_req,
+                                 int req_id,
+                                 int32_t req_flavor,
+                                 bool target_is_self,
+                                 mach_port_t reply_port,
+                                 kern_return_t kr,
+                                 const void *caller) {
+    if (sending && had_req && s_tls_mig_vm_meta.req_id == req_id &&
+        s_tls_mig_vm_meta.pending_bp.patched && send_buf != NULL &&
+        (!receiving || rcv_buf != send_buf || kr != KERN_SUCCESS)) {
+        exception_mask_t orig_mask = s_tls_mig_vm_meta.pending_bp.orig_mask;
+        memcpy((uint8_t *)send_buf + 48U, &orig_mask, sizeof(orig_mask));
+        s_tls_mig_vm_meta.pending_bp.patched = false;
+    }
+    if (sending && !receiving && had_req && kr != KERN_SUCCESS) {
+        pt_mig_ring_erase(reply_port, req_id, req_flavor);
+    }
+    if (kr == KERN_SUCCESS && receiving && rcv_buf != NULL && rcv_cap >= sizeof(mach_msg_header_t)) {
+        pt_sanitize_mig_reply_if_needed(rcv_buf, rcv_cap, rcv_name, had_req, req_id, req_flavor, target_is_self, caller);
+    }
+}
+
+__attribute__((visibility("hidden")))
 void pt_mig_finish_trap_reply(void *rcv_buf,
                               size_t rcv_cap,
                               mach_port_t rcv_name,
@@ -2074,12 +2295,7 @@ void pt_mig_finish_trap_reply(void *rcv_buf,
                               mach_port_t reply_port,
                               kern_return_t kr,
                               const void *caller) {
-    if (sending && !receiving && had_req && kr != KERN_SUCCESS) {
-        pt_mig_ring_erase(reply_port, req_id, req_flavor);
-    }
-    if (kr == KERN_SUCCESS && receiving && rcv_buf != NULL && rcv_cap >= sizeof(mach_msg_header_t)) {
-        pt_sanitize_mig_reply_if_needed(rcv_buf, rcv_cap, rcv_name, had_req, req_id, req_flavor, target_is_self, caller);
-    }
+    pt_mig_finish_trap_reply_ex(NULL, rcv_buf, rcv_cap, rcv_name, sending, receiving, had_req, req_id, req_flavor, target_is_self, reply_port, kr, caller);
 }
 
 extern kern_return_t pt_orig_mach_msg2_internal(void *, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t) __asm("_mach_msg2_internal") __attribute__((weak_import));
@@ -2148,6 +2364,14 @@ static BOOL pt_try_mach_msg_split_kobject_rpc(mach_msg_header_t *msg,
         prio_timeout = (uint64_t)timeout;
     }
 
+    mach_msg_size_t desc_cnt = 0;
+    if ((msg->msgh_bits & MACH_MSGH_BITS_COMPLEX) != 0 &&
+        effective_send_size >= sizeof(mach_msg_header_t) + sizeof(mach_msg_body_t)) {
+        mach_msg_body_t body;
+        memcpy(&body, tmp.bytes + sizeof(mach_msg_header_t), sizeof(body));
+        desc_cnt = body.msgh_descriptor_count;
+    }
+
     s_tls_in_pt_mach_msg++;
     kern_return_t kr = pt_orig_mach_msg2_internal(
         tmp.bytes,
@@ -2155,7 +2379,7 @@ static BOOL pt_try_mach_msg_split_kobject_rpc(mach_msg_header_t *msg,
         (uint64_t)msg->msgh_bits | ((uint64_t)effective_send_size << 32),
         (uint64_t)msg->msgh_remote_port | ((uint64_t)reply_port << 32),
         (uint64_t)(uint32_t)msg->msgh_id << 32,
-        (uint64_t)reply_port << 32,
+        (uint64_t)desc_cnt | ((uint64_t)reply_port << 32),
         (uint64_t)sizeof(tmp),
         prio_timeout);
     if (kr != KERN_SUCCESS) {
@@ -2240,7 +2464,6 @@ static mach_msg_return_t pt_mach_msg_common_impl(mach_msg_header_t *msg,
                                                  const void *caller) {
     BOOL force_dyld = pt_dyld_is_force_task_dyld_sanitize();
     if (s_tls_in_pt_mach_msg > 0 ||
-        pt_other_threads_may_be_suspended() ||
         !pt_is_bypass_enabled() ||
         (!force_dyld && pt_is_effective_system_or_playtools_caller(caller))) {
         return pt_call_orig_mach_msg(kind, msg, option, send_size, rcv_size, rcv_name, timeout, notify, rcv_msg, rcv_limit);
@@ -2407,7 +2630,6 @@ static kern_return_t pt_mach_msg2_impl(void *data, uint64_t option64, uint64_t m
     }
     BOOL force_dyld = pt_dyld_is_force_task_dyld_sanitize();
     if (s_tls_in_pt_mach_msg > 0 ||
-        pt_other_threads_may_be_suspended() ||
         !pt_is_bypass_enabled() ||
         (!force_dyld && pt_is_effective_system_or_playtools_caller(caller))) {
         return pt_call_orig_mach_msg2(use_trap, data, option64, msgh_bits_and_send_size, msgh_remote_and_local_port,
@@ -2456,12 +2678,14 @@ static kern_return_t pt_mach_msg2_impl(void *data, uint64_t option64, uint64_t m
     if (sending) {
         const mach_msg_header_t *hdr = (const mach_msg_header_t *)send_buf;
         mach_msg_bits_t bits = (mach_msg_bits_t)(msgh_bits_and_send_size & 0xFFFFFFFFU);
-        if (send_size == 0) send_size = hdr->msgh_size;
+        if (bits == 0 && hdr != NULL) bits = hdr->msgh_bits;
+        if (send_size == 0 && hdr != NULL) send_size = hdr->msgh_size;
         mach_port_t remote_port = (mach_port_t)(msgh_remote_and_local_port & 0xFFFFFFFFU);
+        if (remote_port == MACH_PORT_NULL && hdr != NULL) remote_port = hdr->msgh_remote_port;
         mach_port_t local_port = (mach_port_t)(msgh_remote_and_local_port >> 32);
         int parsed_id = (int)(msgh_voucher_and_id >> 32);
-        if (parsed_id == 0) parsed_id = hdr->msgh_id;
-        if (local_port == MACH_PORT_NULL) local_port = hdr->msgh_local_port;
+        if (parsed_id == 0 && hdr != NULL) parsed_id = hdr->msgh_id;
+        if (local_port == MACH_PORT_NULL && hdr != NULL) local_port = hdr->msgh_local_port;
         had_req = pt_extract_mig_request_meta(send_buf, bits, send_size, remote_port, parsed_id, &req_flavor,
                                               &target_is_self, &orig_exc_mask, &patched_exc_mask);
         if (had_req) {
@@ -2475,7 +2699,7 @@ static kern_return_t pt_mach_msg2_impl(void *data, uint64_t option64, uint64_t m
     kern_return_t kr = pt_call_orig_mach_msg2(use_trap, data, option64, msgh_bits_and_send_size, msgh_remote_and_local_port,
                                               msgh_voucher_and_id, desc_count_and_rcv_name, rcv_size, priority_and_timeout);
     s_tls_in_pt_mach_msg--;
-    if (patched_exc_mask && (!receiving || kr != KERN_SUCCESS)) {
+    if (patched_exc_mask && (!receiving || rcv_buf != send_buf || kr != KERN_SUCCESS)) {
         memcpy((uint8_t *)send_buf + 48U, &orig_exc_mask, sizeof(orig_exc_mask));
     }
     if (sending && !receiving && had_req && kr != KERN_SUCCESS) {

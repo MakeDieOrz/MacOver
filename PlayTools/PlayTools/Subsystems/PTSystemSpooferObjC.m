@@ -74,12 +74,16 @@ static NSString *ps_cstr_or_default_nsstring(const char *s, NSString *fallback) 
 #define PS_CALL_IN_INTERNAL_SCOPE(needs, expr) \
     ({ \
         BOOL _ps_need_scope = (needs); \
+        __typeof__(expr) _ps_scope_res; \
         if (_ps_need_scope) { \
             pt_enter_internal_scope(); \
         } \
-        __typeof__(expr) _ps_scope_res = (expr); \
-        if (_ps_need_scope) { \
-            pt_leave_internal_scope(); \
+        @try { \
+            _ps_scope_res = (expr); \
+        } @finally { \
+            if (_ps_need_scope) { \
+                pt_leave_internal_scope(); \
+            } \
         } \
         _ps_scope_res; \
     })
@@ -171,8 +175,13 @@ static NSUUID *ps_fallback_vendor_uuid(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         NSString *bundleID = [[NSBundle mainBundle] bundleIdentifier] ?: @"app.makedie.app";
-        const char *vh = pt_get_virtual_home_cstr();
-        NSString *seed = [NSString stringWithFormat:@"ps-idfv:%@:%s", bundleID, (vh != NULL) ? vh : ""];
+        NSArray<NSString *> *parts = [bundleID componentsSeparatedByString:@"."];
+        NSString *vendorKey = (parts.count >= 3)
+            ? [[parts subarrayWithRange:NSMakeRange(0, parts.count - 1)] componentsJoinedByString:@"."]
+            : bundleID;
+        NSUUID *hostUUID = ps_cached_host_hardware_uuid();
+        NSString *hostStr = hostUUID ? hostUUID.UUIDString : @"";
+        NSString *seed = [NSString stringWithFormat:@"ps-idfv-v2:%@:%@", vendorKey, hostStr];
         NSData *seedData = [seed dataUsingEncoding:NSUTF8StringEncoding];
         uint8_t digest[CC_SHA256_DIGEST_LENGTH];
         CC_SHA256(seedData.bytes, (CC_LONG)seedData.length, digest);
@@ -226,12 +235,8 @@ PS_DEF_BYPASS_GETTER(UIUserInterfaceIdiom, pm_hook_userInterfaceIdiom, YES,
 
 - (UIUserInterfaceIdiom) pm_hook_traitUserInterfaceIdiom {
     UIUserInterfaceIdiom orig = [self pm_hook_traitUserInterfaceIdiom];
-    if (orig == UIUserInterfaceIdiomUnspecified) {
-        return orig;
-    }
-    if (ps_is_app_bypass_caller(__builtin_return_address(0))) {
-        BOOL isIPhone = ps_is_iphone_device_model();
-        return isIPhone ? UIUserInterfaceIdiomPhone : (orig == UIUserInterfaceIdiomMac ? UIUserInterfaceIdiomPad : orig);
+    if (orig == UIUserInterfaceIdiomMac && ps_is_app_bypass_caller(__builtin_return_address(0))) {
+        return ps_is_iphone_device_model() ? UIUserInterfaceIdiomPhone : UIUserInterfaceIdiomPad;
     }
     return orig;
 }
@@ -241,15 +246,10 @@ PS_DEF_BYPASS_GETTER(UIUserInterfaceIdiom, pm_hook_userInterfaceIdiom, YES,
     if (desc.length > 0 && ps_is_app_bypass_caller(__builtin_return_address(0))) {
         BOOL isIPhone = ps_is_iphone_device_model();
         static NSRegularExpression *s_macRegex = nil;
-        static NSRegularExpression *s_padRegex = nil;
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
             s_macRegex = [NSRegularExpression
                 regularExpressionWithPattern:@"((?:_UITraitName)?UserInterfaceIdiom|\\bidiom)(\\s*[:=]\\s*)Mac\\b"
-                                     options:NSRegularExpressionCaseInsensitive
-                                       error:nil];
-            s_padRegex = [NSRegularExpression
-                regularExpressionWithPattern:@"((?:_UITraitName)?UserInterfaceIdiom|\\bidiom)(\\s*[:=]\\s*)Pad\\b"
                                      options:NSRegularExpressionCaseInsensitive
                                        error:nil];
         });
@@ -260,25 +260,620 @@ PS_DEF_BYPASS_GETTER(UIUserInterfaceIdiom, pm_hook_userInterfaceIdiom, YES,
                                                           range:NSMakeRange(0, desc.length)
                                                    withTemplate:target];
         }
-        if (isIPhone && s_padRegex != nil) {
-            desc = [s_padRegex stringByReplacingMatchesInString:desc
-                                                        options:0
-                                                          range:NSMakeRange(0, desc.length)
-                                                   withTemplate:@"$1$2Phone"];
-        }
     }
     return desc;
 }
 
-- (UIDisplayGamut) pm_hook_traitDisplayGamut {
-    if (ps_is_app_bypass_caller(__builtin_return_address(0))) {
-        const char *m = pt_get_device_model_cstr();
-        return (m != NULL && strcmp(m, "iPad6,7") == 0) ? UIDisplayGamutSRGB : UIDisplayGamutP3;
+PS_DEF_BYPASS_GETTER(NSInteger, pm_hook_traitSceneCaptureState, YES, 0)
+
+typedef struct {
+    UIUserInterfaceIdiom targetIdiom;
+    CGFloat targetScale;
+    UIDisplayGamut targetGamut;
+    UIUserInterfaceSizeClass targetH;
+    UIUserInterfaceSizeClass targetV;
+} ps_tc_cache_key_t;
+
+static os_unfair_lock s_ps_tc_cache_lock = OS_UNFAIR_LOCK_INIT;
+static UITraitCollection *s_ps_tc_cache_orig[4];
+static UITraitCollection *s_ps_tc_cache_result[4];
+static ps_tc_cache_key_t s_ps_tc_cache_keys[4];
+static NSUInteger s_ps_tc_cache_next = 0;
+static _Thread_local int s_ps_tc_perform_depth = 0;
+
+static UITraitCollection *ps_sanitized_environment_trait_collection(UITraitCollection *orig,
+                                                                    UIView *optView,
+                                                                    UIScreen *optScreen,
+                                                                    BOOL preserveOverrides) {
+    if (orig == nil) {
+        return nil;
     }
-    return [self pm_hook_traitDisplayGamut];
+    const pt_device_profile_t *p = pt_get_active_device_profile();
+    BOOL isIPhone = (p != NULL) ? !p->is_ipad : ps_is_iphone_device_model();
+    UIUserInterfaceIdiom origIdiom = orig.userInterfaceIdiom;
+    UIUserInterfaceIdiom envIdiom = isIPhone ? UIUserInterfaceIdiomPhone : UIUserInterfaceIdiomPad;
+    double ns = pt_get_device_native_scale();
+    if (ns <= 0.0) {
+        ns = (p != NULL && p->native_scale > 0.0) ? p->native_scale : (isIPhone ? 3.0 : 2.0);
+    }
+    CGFloat envScale = (CGFloat)ns;
+    const char *m = (p != NULL) ? p->model : pt_get_device_model_cstr();
+    UIDisplayGamut envGamut = (m != NULL && strcmp(m, "iPad6,7") == 0) ? UIDisplayGamutSRGB : UIDisplayGamutP3;
+
+    UIScreen *scr = optScreen;
+    if (scr == nil && optView != nil) {
+        scr = optView.window.windowScene.screen;
+    }
+    CGRect b = CGRectZero;
+    if ([optView isKindOfClass:[UIWindow class]] && optView.bounds.size.width > 1.0 && optView.bounds.size.height > 1.0) {
+        b = optView.bounds;
+    } else if (optView.window != nil && optView.window.bounds.size.width > 1.0 && optView.window.bounds.size.height > 1.0) {
+        b = optView.window.bounds;
+    } else {
+        b = pt_get_effective_screen_bounds_for_spoofer(scr);
+    }
+
+    UIUserInterfaceSizeClass envH = UIUserInterfaceSizeClassRegular;
+    UIUserInterfaceSizeClass envV = UIUserInterfaceSizeClassRegular;
+    if (isIPhone) {
+        BOOL isLandscape = (b.size.width > b.size.height && b.size.height > 1.0);
+        if (!isLandscape) {
+            envH = UIUserInterfaceSizeClassCompact;
+            envV = UIUserInterfaceSizeClassRegular;
+        } else {
+            double nw = (p != NULL && p->native_width > 0) ? (double)p->native_width : (double)pt_get_device_native_width();
+            BOOL isPlusMax = (ns > 0.0 && nw > 0.0 && (nw / ns) >= 414.0);
+            envH = isPlusMax ? UIUserInterfaceSizeClassRegular : UIUserInterfaceSizeClassCompact;
+            envV = UIUserInterfaceSizeClassCompact;
+        }
+    }
+
+    UIUserInterfaceIdiom targetIdiom = envIdiom;
+    CGFloat targetScale = envScale;
+    UIDisplayGamut targetGamut = envGamut;
+    UIUserInterfaceSizeClass targetH = envH;
+    UIUserInterfaceSizeClass targetV = envV;
+
+    if (preserveOverrides && optView != nil) {
+        UIWindow *win = [optView isKindOfClass:[UIWindow class]] ? (UIWindow *)optView : optView.window;
+        if (win != nil) {
+            __block UITraitCollection *rawWinTrait = nil;
+            pt_enter_internal_scope();
+            @try {
+                rawWinTrait = win.traitCollection;
+            } @finally {
+                pt_leave_internal_scope();
+            }
+            if (rawWinTrait != nil) {
+                UIUserInterfaceIdiom rawWinIdiom = rawWinTrait.userInterfaceIdiom;
+                if (origIdiom != UIUserInterfaceIdiomUnspecified &&
+                    origIdiom != UIUserInterfaceIdiomMac &&
+                    origIdiom != rawWinIdiom &&
+                    !(envIdiom == UIUserInterfaceIdiomPhone &&
+                      origIdiom == UIUserInterfaceIdiomPad &&
+                      rawWinIdiom == UIUserInterfaceIdiomMac)) {
+                    targetIdiom = origIdiom;
+                }
+                if (orig.displayScale > 0.0 && fabs(orig.displayScale - rawWinTrait.displayScale) >= 0.01) {
+                    targetScale = orig.displayScale;
+                }
+                if (orig.displayGamut != UIDisplayGamutUnspecified && orig.displayGamut != rawWinTrait.displayGamut) {
+                    targetGamut = orig.displayGamut;
+                }
+                if (orig.horizontalSizeClass != UIUserInterfaceSizeClassUnspecified &&
+                    orig.horizontalSizeClass != rawWinTrait.horizontalSizeClass) {
+                    targetH = orig.horizontalSizeClass;
+                }
+                if (orig.verticalSizeClass != UIUserInterfaceSizeClassUnspecified &&
+                    orig.verticalSizeClass != rawWinTrait.verticalSizeClass) {
+                    targetV = orig.verticalSizeClass;
+                }
+            }
+        }
+    }
+
+    if (origIdiom == targetIdiom &&
+        fabs(orig.displayScale - targetScale) < 0.01 &&
+        orig.displayGamut == targetGamut &&
+        orig.horizontalSizeClass == targetH &&
+        orig.verticalSizeClass == targetV) {
+        return orig;
+    }
+
+    os_unfair_lock_lock(&s_ps_tc_cache_lock);
+    for (NSUInteger i = 0; i < PS_ARRAY_COUNT(s_ps_tc_cache_orig); i++) {
+        if (s_ps_tc_cache_orig[i] == orig &&
+            s_ps_tc_cache_keys[i].targetIdiom == targetIdiom &&
+            fabs(s_ps_tc_cache_keys[i].targetScale - targetScale) < 0.01 &&
+            s_ps_tc_cache_keys[i].targetGamut == targetGamut &&
+            s_ps_tc_cache_keys[i].targetH == targetH &&
+            s_ps_tc_cache_keys[i].targetV == targetV &&
+            s_ps_tc_cache_result[i] != nil) {
+            UITraitCollection *cached = s_ps_tc_cache_result[i];
+            os_unfair_lock_unlock(&s_ps_tc_cache_lock);
+            return cached;
+        }
+    }
+    os_unfair_lock_unlock(&s_ps_tc_cache_lock);
+
+    UITraitCollection *res = orig;
+    pt_enter_internal_scope();
+    @try {
+        NSMutableArray<UITraitCollection *> *parts = [NSMutableArray arrayWithObject:orig];
+        if (origIdiom != targetIdiom && targetIdiom != UIUserInterfaceIdiomUnspecified) {
+            UITraitCollection *t = [UITraitCollection traitCollectionWithUserInterfaceIdiom:targetIdiom];
+            if (t != nil) [parts addObject:t];
+        }
+        if (targetScale > 0.0 && fabs(orig.displayScale - targetScale) >= 0.01) {
+            UITraitCollection *t = [UITraitCollection traitCollectionWithDisplayScale:targetScale];
+            if (t != nil) [parts addObject:t];
+        }
+        if (orig.displayGamut != targetGamut && targetGamut != UIDisplayGamutUnspecified) {
+            UITraitCollection *t = [UITraitCollection traitCollectionWithDisplayGamut:targetGamut];
+            if (t != nil) [parts addObject:t];
+        }
+        if (orig.horizontalSizeClass != targetH && targetH != UIUserInterfaceSizeClassUnspecified) {
+            UITraitCollection *t = [UITraitCollection traitCollectionWithHorizontalSizeClass:targetH];
+            if (t != nil) [parts addObject:t];
+        }
+        if (orig.verticalSizeClass != targetV && targetV != UIUserInterfaceSizeClassUnspecified) {
+            UITraitCollection *t = [UITraitCollection traitCollectionWithVerticalSizeClass:targetV];
+            if (t != nil) [parts addObject:t];
+        }
+        if (parts.count > 1) {
+            UITraitCollection *merged = [UITraitCollection traitCollectionWithTraitsFromCollections:parts];
+            if (merged != nil) {
+                res = merged;
+            }
+        }
+    } @finally {
+        pt_leave_internal_scope();
+    }
+
+    os_unfair_lock_lock(&s_ps_tc_cache_lock);
+    NSUInteger slot = s_ps_tc_cache_next % PS_ARRAY_COUNT(s_ps_tc_cache_orig);
+    s_ps_tc_cache_next++;
+    UITraitCollection *evictedOrig = s_ps_tc_cache_orig[slot];
+    UITraitCollection *evictedRes = s_ps_tc_cache_result[slot];
+    s_ps_tc_cache_orig[slot] = orig;
+    s_ps_tc_cache_result[slot] = res;
+    s_ps_tc_cache_keys[slot] = (ps_tc_cache_key_t){
+        .targetIdiom = targetIdiom,
+        .targetScale = targetScale,
+        .targetGamut = targetGamut,
+        .targetH = targetH,
+        .targetV = targetV,
+    };
+    os_unfair_lock_unlock(&s_ps_tc_cache_lock);
+    (void)evictedOrig;
+    (void)evictedRes;
+    return res;
 }
 
-PS_DEF_BYPASS_GETTER(NSInteger, pm_hook_traitSceneCaptureState, YES, 0)
+- (UITraitCollection *) pm_ps_screen_traitCollection {
+    UITraitCollection *orig = [self pm_ps_screen_traitCollection];
+    if (ps_is_app_bypass_caller(__builtin_return_address(0))) {
+        return ps_sanitized_environment_trait_collection(orig, nil, (UIScreen *)self, NO);
+    }
+    return orig;
+}
+
+- (UITraitCollection *) pm_ps_window_traitCollection {
+    UITraitCollection *orig = [self pm_ps_window_traitCollection];
+    if (ps_is_app_bypass_caller(__builtin_return_address(0)) &&
+        !ps_is_internal_playtools_window((UIWindow *)self)) {
+        UIWindow *win = (UIWindow *)self;
+        return ps_sanitized_environment_trait_collection(orig, win, win.windowScene.screen, NO);
+    }
+    return orig;
+}
+
+- (UITraitCollection *) pm_ps_scene_traitCollection {
+    UITraitCollection *orig = [self pm_ps_scene_traitCollection];
+    if (ps_is_app_bypass_caller(__builtin_return_address(0))) {
+        UIScreen *scr = [self isKindOfClass:[UIWindowScene class]] ? ((UIWindowScene *)self).screen : nil;
+        return ps_sanitized_environment_trait_collection(orig, nil, scr, NO);
+    }
+    return orig;
+}
+
+- (UITraitCollection *) pm_ps_view_traitCollection {
+    UITraitCollection *orig = [self pm_ps_view_traitCollection];
+    if (ps_is_app_bypass_caller(__builtin_return_address(0)) &&
+        !ps_is_internal_playtools_view((UIView *)self)) {
+        return ps_sanitized_environment_trait_collection(orig, (UIView *)self, nil, YES);
+    }
+    return orig;
+}
+
+- (UITraitCollection *) pm_ps_vc_traitCollection {
+    UITraitCollection *orig = [self pm_ps_vc_traitCollection];
+    if (ps_is_app_bypass_caller(__builtin_return_address(0))) {
+        UIView *viewIfLoaded = ((UIViewController *)self).viewIfLoaded;
+        if (viewIfLoaded == nil || !ps_is_internal_playtools_view(viewIfLoaded)) {
+            return ps_sanitized_environment_trait_collection(orig, viewIfLoaded, nil, YES);
+        }
+    }
+    return orig;
+}
+
+- (UITraitCollection *) pm_ps_pc_traitCollection {
+    UITraitCollection *orig = [self pm_ps_pc_traitCollection];
+    if (ps_is_app_bypass_caller(__builtin_return_address(0))) {
+        UIViewController *pvc = ((UIPresentationController *)self).presentedViewController;
+        UIView *v = (pvc != nil) ? pvc.viewIfLoaded : nil;
+        UIWindow *w = (v != nil) ? v.window : nil;
+        return ps_sanitized_environment_trait_collection(orig, v ?: w, w.windowScene.screen, YES);
+    }
+    return orig;
+}
+
++ (UITraitCollection *) pm_ps_tc_currentTraitCollection {
+    UITraitCollection *orig = [self pm_ps_tc_currentTraitCollection];
+    if (s_ps_tc_perform_depth == 0 && ps_is_app_bypass_caller(__builtin_return_address(0))) {
+        return ps_sanitized_environment_trait_collection(orig, nil, nil, NO);
+    }
+    return orig;
+}
+
+- (void) pm_ps_tc_performAsCurrentTraitCollection:(void (^)(void))actions {
+    if (ps_is_app_bypass_caller(__builtin_return_address(0))) {
+        s_ps_tc_perform_depth++;
+        @try {
+            [self pm_ps_tc_performAsCurrentTraitCollection:actions];
+        } @finally {
+            s_ps_tc_perform_depth--;
+        }
+        return;
+    }
+    [self pm_ps_tc_performAsCurrentTraitCollection:actions];
+}
+
+static const char kPSExplicitContentScaleKey = 0;
+static const char kPSExplicitLayerScaleKey = 0;
+
+- (void) pm_ps_view_setContentScaleFactor:(CGFloat)scale {
+    if (ps_is_app_bypass_caller(__builtin_return_address(0)) &&
+        !ps_is_internal_playtools_view((UIView *)self)) {
+        objc_setAssociatedObject(self, &kPSExplicitContentScaleKey, @YES, OBJC_ASSOCIATION_RETAIN);
+    }
+    [self pm_ps_view_setContentScaleFactor:scale];
+}
+
+- (CGFloat) pm_ps_view_contentScaleFactor {
+    CGFloat orig = [self pm_ps_view_contentScaleFactor];
+    if (ps_is_app_bypass_caller(__builtin_return_address(0)) &&
+        !ps_is_internal_playtools_view((UIView *)self) &&
+        objc_getAssociatedObject(self, &kPSExplicitContentScaleKey) == nil &&
+        objc_getAssociatedObject(((UIView *)self).layer, &kPSExplicitLayerScaleKey) == nil &&
+        orig > 0.0) {
+        double ns = pt_get_device_native_scale();
+        if (ns > 0.0) {
+            return (CGFloat)ns;
+        }
+    }
+    return orig;
+}
+
+- (void) pm_ps_layer_setContentsScale:(CGFloat)scale {
+    if (ps_is_app_bypass_caller(__builtin_return_address(0)) &&
+        !ps_is_internal_playtools_layer((CALayer *)self)) {
+        objc_setAssociatedObject(self, &kPSExplicitLayerScaleKey, @YES, OBJC_ASSOCIATION_RETAIN);
+    }
+    [self pm_ps_layer_setContentsScale:scale];
+}
+
+- (CGFloat) pm_ps_layer_contentsScale {
+    CGFloat orig = [self pm_ps_layer_contentsScale];
+    if (ps_is_app_bypass_caller(__builtin_return_address(0)) &&
+        !ps_is_internal_playtools_layer((CALayer *)self) &&
+        objc_getAssociatedObject(self, &kPSExplicitLayerScaleKey) == nil &&
+        orig > 0.0) {
+        id del = ((CALayer *)self).delegate;
+        if ([del isKindOfClass:[UIView class]] &&
+            !ps_is_internal_playtools_view((UIView *)del) &&
+            objc_getAssociatedObject(del, &kPSExplicitContentScaleKey) == nil) {
+            double ns = pt_get_device_native_scale();
+            if (ns > 0.0) {
+                return (CGFloat)ns;
+            }
+        }
+    }
+    return orig;
+}
+
+static BOOL ps_is_status_bar_hidden_for_window(UIWindow *optWindow) {
+    BOOL hidden = NO;
+    pt_enter_internal_scope();
+    @try {
+        id vcBased = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"UIViewControllerBasedStatusBarAppearance"];
+        BOOL useVCBased = (vcBased == nil || ([vcBased respondsToSelector:@selector(boolValue)] && [vcBased boolValue]));
+        if (useVCBased) {
+            UIViewController *vc = optWindow.rootViewController;
+            for (int depth = 0; depth < 8 && vc != nil; depth++) {
+                UIViewController *child = [vc childViewControllerForStatusBarHidden];
+                if (child != nil && child != vc) {
+                    vc = child;
+                    continue;
+                }
+                if (vc.presentedViewController != nil && !vc.presentedViewController.isBeingDismissed) {
+                    vc = vc.presentedViewController;
+                    continue;
+                }
+                break;
+            }
+            if (vc != nil) {
+                hidden = [vc prefersStatusBarHidden];
+            } else {
+                id val = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"UIStatusBarHidden"];
+                if ([val respondsToSelector:@selector(boolValue)]) {
+                    hidden = [val boolValue];
+                }
+            }
+        } else {
+            id val = [[NSBundle mainBundle] objectForInfoDictionaryKey:@"UIStatusBarHidden"];
+            if ([val respondsToSelector:@selector(boolValue)]) {
+                hidden = [val boolValue];
+            }
+        }
+    } @finally {
+        pt_leave_internal_scope();
+    }
+    return hidden;
+}
+
+static void ps_compute_spoofed_safe_area_and_status_bar(UIWindow *optWindow,
+                                                        UIEdgeInsets *outInsets,
+                                                        CGRect *outSBFrame,
+                                                        BOOL *outSBHidden) {
+    UIScreen *scr = (optWindow != nil) ? optWindow.windowScene.screen : nil;
+    CGRect scrBounds = pt_get_effective_screen_bounds_for_spoofer(scr);
+    CGRect winBounds = (optWindow != nil && optWindow.bounds.size.width > 1.0 && optWindow.bounds.size.height > 1.0)
+        ? optWindow.bounds
+        : scrBounds;
+    CGFloat w = winBounds.size.width;
+    CGFloat h = winBounds.size.height;
+    BOOL sbHidden = ps_is_status_bar_hidden_for_window(optWindow);
+    if (w <= 1.0 || h <= 1.0) {
+        if (outInsets != NULL) *outInsets = UIEdgeInsetsZero;
+        if (outSBFrame != NULL) *outSBFrame = CGRectZero;
+        if (outSBHidden != NULL) *outSBHidden = sbHidden;
+        return;
+    }
+
+    BOOL isLandscape = (w > h);
+    CGFloat scrMin = (scrBounds.size.width > 1.0 && scrBounds.size.height > 1.0)
+        ? MIN(scrBounds.size.width, scrBounds.size.height)
+        : MIN(w, h);
+    CGFloat scrMax = (scrBounds.size.width > 1.0 && scrBounds.size.height > 1.0)
+        ? MAX(scrBounds.size.width, scrBounds.size.height)
+        : MAX(w, h);
+
+    const pt_device_profile_t *p = pt_get_active_device_profile();
+    BOOL isIPad = (p != NULL) ? p->is_ipad : NO;
+    const char *m = (p != NULL) ? p->model : pt_get_device_model_cstr();
+
+    UIEdgeInsets insets = UIEdgeInsetsZero;
+    CGFloat sbHeight = 0.0;
+    if (isIPad) {
+        BOOL hasFaceID = (p != NULL) ? p->has_face_id : (m != NULL && strcmp(m, "iPad6,7") != 0);
+        sbHeight = hasFaceID ? 24.0 : 20.0;
+        CGFloat topInset = sbHidden ? 0.0 : sbHeight;
+        CGFloat bottomInset = hasFaceID ? 20.0 : 0.0;
+        insets = UIEdgeInsetsMake(topInset, 0.0, bottomInset, 0.0);
+    } else {
+        BOOL hasFaceID = (p != NULL) ? p->has_face_id : (scrMax >= 780.0);
+        if (!hasFaceID) {
+            sbHeight = 20.0;
+            insets = UIEdgeInsetsMake((sbHidden || isLandscape) ? 0.0 : 20.0, 0.0, 0.0, 0.0);
+            if (isLandscape) {
+                sbHidden = YES;
+            }
+        } else {
+            CGFloat safeTop = 44.0;
+            CGFloat portSB = 44.0;
+            if (scrMin >= 439.0 && scrMax >= 955.0) {
+                safeTop = 62.0;
+                portSB = 54.0;
+            } else if ((scrMin >= 429.0 && scrMax >= 931.0) ||
+                       (scrMin >= 392.0 && scrMax >= 851.0 &&
+                        m != NULL && (strcmp(m, "iPhone15,2") == 0 || strcmp(m, "iPhone15,3") == 0 ||
+                                      strncmp(m, "iPhone16,", 9) == 0 || strncmp(m, "iPhone17,", 9) == 0 ||
+                                      strncmp(m, "iPhone18,", 9) == 0))) {
+                safeTop = 59.0;
+                portSB = 54.0;
+            } else if ((scrMin >= 427.0 && scrMax >= 925.0) ||
+                       (scrMin >= 389.0 && scrMax >= 843.0)) {
+                safeTop = 47.0;
+                portSB = 47.0;
+            }
+            if (isLandscape) {
+                insets = UIEdgeInsetsMake(0.0, safeTop, 21.0, safeTop);
+                sbHeight = 0.0;
+                sbHidden = YES;
+            } else {
+                insets = UIEdgeInsetsMake(safeTop, 0.0, 34.0, 0.0);
+                sbHeight = portSB;
+            }
+        }
+    }
+    if (insets.top + insets.bottom >= h * 0.4 || insets.left + insets.right >= w * 0.4) {
+        insets = UIEdgeInsetsZero;
+    }
+    if (outInsets != NULL) *outInsets = insets;
+    if (outSBHidden != NULL) *outSBHidden = sbHidden;
+    if (outSBFrame != NULL) {
+        *outSBFrame = sbHidden ? CGRectZero : CGRectMake(0.0, 0.0, w, sbHeight);
+    }
+}
+
+- (UIEdgeInsets) pm_ps_window_safeAreaInsets {
+    UIWindow *win = (UIWindow *)self;
+    if (ps_is_app_bypass_caller(__builtin_return_address(0)) &&
+        !ps_is_internal_playtools_window(win) &&
+        win.bounds.size.width >= 200.0 && win.bounds.size.height >= 200.0) {
+        UIEdgeInsets insets = UIEdgeInsetsZero;
+        ps_compute_spoofed_safe_area_and_status_bar(win, &insets, NULL, NULL);
+        return insets;
+    }
+    return [self pm_ps_window_safeAreaInsets];
+}
+
+static UIEdgeInsets ps_spoofed_view_safe_area_insets(UIView *view, UIEdgeInsets orig) {
+    UIWindow *win = view.window;
+    if (win == nil || ps_is_internal_playtools_window(win) ||
+        win.bounds.size.width < 200.0 || win.bounds.size.height < 200.0) {
+        return orig;
+    }
+    UIEdgeInsets winInsets = UIEdgeInsetsZero;
+    ps_compute_spoofed_safe_area_and_status_bar(win, &winInsets, NULL, NULL);
+    __block CGRect rectInWin = CGRectZero;
+    pt_enter_internal_scope();
+    @try {
+        rectInWin = [view convertRect:view.bounds toView:win];
+    } @finally {
+        pt_leave_internal_scope();
+    }
+    CGRect wb = win.bounds;
+    if (CGRectIsNull(rectInWin) || CGRectIsEmpty(rectInWin) || !CGRectIntersectsRect(rectInWin, wb)) {
+        return orig;
+    }
+    CGFloat top = MAX(0.0, winInsets.top - MAX(0.0, rectInWin.origin.y));
+    CGFloat left = MAX(0.0, winInsets.left - MAX(0.0, rectInWin.origin.x));
+    CGFloat bottom = MAX(0.0, winInsets.bottom - MAX(0.0, wb.size.height - CGRectGetMaxY(rectInWin)));
+    CGFloat right = MAX(0.0, winInsets.right - MAX(0.0, wb.size.width - CGRectGetMaxX(rectInWin)));
+    return UIEdgeInsetsMake(MAX(orig.top, top), MAX(orig.left, left),
+                            MAX(orig.bottom, bottom), MAX(orig.right, right));
+}
+
+- (UIEdgeInsets) pm_ps_view_safeAreaInsets {
+    UIEdgeInsets orig = [self pm_ps_view_safeAreaInsets];
+    if ([self isKindOfClass:[UIWindow class]] ||
+        !ps_is_app_bypass_caller(__builtin_return_address(0)) ||
+        ps_is_internal_playtools_view((UIView *)self)) {
+        return orig;
+    }
+    return ps_spoofed_view_safe_area_insets((UIView *)self, orig);
+}
+
+- (CGRect) pm_ps_layoutGuide_layoutFrame {
+    CGRect orig = [self pm_ps_layoutGuide_layoutFrame];
+    if (!ps_is_app_bypass_caller(__builtin_return_address(0))) {
+        return orig;
+    }
+    UILayoutGuide *guide = (UILayoutGuide *)self;
+    UIView *owning = guide.owningView;
+    if (owning == nil || owning.window == nil ||
+        CGRectIsEmpty(owning.bounds) ||
+        ps_is_internal_playtools_view(owning)) {
+        return orig;
+    }
+    UILayoutGuide *safeGuide = nil;
+    pt_enter_internal_scope();
+    @try {
+        safeGuide = owning.safeAreaLayoutGuide;
+    } @finally {
+        pt_leave_internal_scope();
+    }
+    if (safeGuide == guide) {
+        CGRect ob = owning.bounds;
+        UIEdgeInsets origInsets = UIEdgeInsetsMake(
+            MAX(0.0, orig.origin.y - ob.origin.y),
+            MAX(0.0, orig.origin.x - ob.origin.x),
+            MAX(0.0, CGRectGetMaxY(ob) - CGRectGetMaxY(orig)),
+            MAX(0.0, CGRectGetMaxX(ob) - CGRectGetMaxX(orig)));
+        UIEdgeInsets finalInsets = origInsets;
+        if ([owning isKindOfClass:[UIWindow class]]) {
+            UIWindow *win = (UIWindow *)owning;
+            if (!ps_is_internal_playtools_window(win) &&
+                win.bounds.size.width >= 200.0 && win.bounds.size.height >= 200.0) {
+                ps_compute_spoofed_safe_area_and_status_bar(win, &finalInsets, NULL, NULL);
+            }
+        } else {
+            finalInsets = ps_spoofed_view_safe_area_insets(owning, origInsets);
+        }
+        return UIEdgeInsetsInsetRect(ob, finalInsets);
+    }
+    return orig;
+}
+
+static UIWindow *ps_status_bar_manager_window(id sbm) {
+    UIWindow *win = nil;
+    UIWindowScene *ws = nil;
+    SEL wsSel = @selector(windowScene);
+    if ([sbm respondsToSelector:wsSel]) {
+        ws = ((UIWindowScene *(*)(id, SEL))objc_msgSend)(sbm, wsSel);
+    }
+    if (ws == nil) {
+        @try {
+            id candidate = [sbm valueForKey:@"windowScene"];
+            if ([candidate isKindOfClass:[UIWindowScene class]]) {
+                ws = (UIWindowScene *)candidate;
+            }
+        } @catch (NSException *ignored) {
+            (void)ignored;
+        }
+    }
+    if (ws != nil) {
+        if ([ws respondsToSelector:@selector(keyWindow)]) {
+            win = ws.keyWindow;
+        }
+        if (win == nil || ps_is_internal_playtools_window(win)) {
+            win = ps_first_non_internal_window(ws.windows);
+        }
+    }
+    if (win == nil || ps_is_internal_playtools_window(win)) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        win = ps_first_non_internal_window([UIApplication sharedApplication].windows);
+#pragma clang diagnostic pop
+    }
+    return win;
+}
+
+- (CGRect) pm_ps_sbm_statusBarFrame {
+    if (ps_is_app_bypass_caller(__builtin_return_address(0))) {
+        CGRect sbFrame = CGRectZero;
+        ps_compute_spoofed_safe_area_and_status_bar(ps_status_bar_manager_window(self), NULL, &sbFrame, NULL);
+        return sbFrame;
+    }
+    return [self pm_ps_sbm_statusBarFrame];
+}
+
+- (BOOL) pm_ps_sbm_isStatusBarHidden {
+    if (ps_is_app_bypass_caller(__builtin_return_address(0))) {
+        BOOL hidden = NO;
+        ps_compute_spoofed_safe_area_and_status_bar(ps_status_bar_manager_window(self), NULL, NULL, &hidden);
+        return hidden;
+    }
+    return [self pm_ps_sbm_isStatusBarHidden];
+}
+
+- (CGRect) pm_ps_app_statusBarFrame {
+    if (ps_is_app_bypass_caller(__builtin_return_address(0))) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        UIWindow *win = ps_first_non_internal_window(((UIApplication *)self).windows);
+#pragma clang diagnostic pop
+        CGRect sbFrame = CGRectZero;
+        ps_compute_spoofed_safe_area_and_status_bar(win, NULL, &sbFrame, NULL);
+        return sbFrame;
+    }
+    return [self pm_ps_app_statusBarFrame];
+}
+
+- (BOOL) pm_ps_app_isStatusBarHidden {
+    if (ps_is_app_bypass_caller(__builtin_return_address(0))) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        UIWindow *win = ps_first_non_internal_window(((UIApplication *)self).windows);
+#pragma clang diagnostic pop
+        BOOL hidden = NO;
+        ps_compute_spoofed_safe_area_and_status_bar(win, NULL, NULL, &hidden);
+        return hidden;
+    }
+    return [self pm_ps_app_isStatusBarHidden];
+}
 
 static const char kPSProximityMonitoringEnabledKey = 0;
 
@@ -299,11 +894,12 @@ static const char kPSProximityMonitoringEnabledKey = 0;
 }
 
 PS_DEF_BYPASS_GETTER(BOOL, pm_ps_proximityState, ps_is_iphone_device_model(), NO)
+PS_DEF_BYPASS_GETTER(NSInteger, pm_ps_feedbackSupportLevel, ps_is_iphone_device_model(), 2)
 
-- (BOOL) pm_canOpenURL:(NSURL *)url {
+static BOOL ps_is_blocked_url_scheme_for_app(NSURL *url, const void *caller) {
     if (url != nil && url.scheme != nil &&
         pt_is_bypass_enabled() &&
-        !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+        !ps_is_effective_system_or_playtools_caller(caller)) {
         static NSSet<NSString *> *s_blockedSchemes = nil;
         static dispatch_once_t onceToken;
         dispatch_once(&onceToken, ^{
@@ -324,22 +920,54 @@ PS_DEF_BYPASS_GETTER(BOOL, pm_ps_proximityState, ps_is_iphone_device_model(), NO
                 @"playcover",
                 @"macover",
                 @"x-apple.systempreferences",
+                @"x-apple.systemsettings",
                 @"macappstore",
                 @"macappstores",
                 @"finder",
                 @"applescript",
                 @"x-man-page",
                 @"vnc",
+                @"telnet",
+                @"smb",
                 @"afp",
                 @"dict"
             ]];
         });
         NSString *scheme = [url.scheme lowercaseString];
         if ([s_blockedSchemes containsObject:scheme]) {
-            return NO;
+            return YES;
         }
     }
+    return NO;
+}
+
+- (BOOL) pm_canOpenURL:(NSURL *)url {
+    if (ps_is_blocked_url_scheme_for_app(url, __builtin_return_address(0))) {
+        return NO;
+    }
     return [self pm_canOpenURL:url];
+}
+
+- (void) pm_ps_openURL:(NSURL *)url
+               options:(NSDictionary<UIApplicationOpenExternalURLOptionsKey, id> *)options
+     completionHandler:(void (^)(BOOL success))completion {
+    if (ps_is_blocked_url_scheme_for_app(url, __builtin_return_address(0))) {
+        if (completion != nil) {
+            void (^cb)(BOOL) = [completion copy];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                cb(NO);
+            });
+        }
+        return;
+    }
+    [self pm_ps_openURL:url options:options completionHandler:completion];
+}
+
+- (BOOL) pm_ps_openURL:(NSURL *)url {
+    if (ps_is_blocked_url_scheme_for_app(url, __builtin_return_address(0))) {
+        return NO;
+    }
+    return [self pm_ps_openURL:url];
 }
 
 
@@ -627,7 +1255,7 @@ __attribute__((visibility("hidden"))) NSString *ps_app_settings_plist_path(void)
     return s_plistPath;
 }
 
-- (instancetype) pm_ps_initWithPath:(NSString *)path {
+- (instancetype) pm_ps_initWithPath:(NSString *)path __attribute__((objc_method_family(init))) {
     const void *caller = __builtin_return_address(0);
     NSString *resolved = nil;
     BOOL needsInternal = NO;
@@ -637,8 +1265,11 @@ __attribute__((visibility("hidden"))) NSString *ps_app_settings_plist_path(void)
     id b = nil;
     if (needsInternal) {
         pt_enter_internal_scope();
-        b = [self pm_ps_initWithPath:resolved];
-        pt_leave_internal_scope();
+        @try {
+            b = [self pm_ps_initWithPath:resolved];
+        } @finally {
+            pt_leave_internal_scope();
+        }
     } else {
         b = [self pm_ps_initWithPath:resolved];
     }
@@ -648,7 +1279,7 @@ __attribute__((visibility("hidden"))) NSString *ps_app_settings_plist_path(void)
     return b;
 }
 
-- (instancetype) pm_ps_initWithURL:(NSURL *)url {
+- (instancetype) pm_ps_initWithURL:(NSURL *)url __attribute__((objc_method_family(init))) {
     const void *caller = __builtin_return_address(0);
     NSURL *resolved = nil;
     BOOL needsInternal = NO;
@@ -658,8 +1289,11 @@ __attribute__((visibility("hidden"))) NSString *ps_app_settings_plist_path(void)
     id b = nil;
     if (needsInternal) {
         pt_enter_internal_scope();
-        b = [self pm_ps_initWithURL:resolved];
-        pt_leave_internal_scope();
+        @try {
+            b = [self pm_ps_initWithURL:resolved];
+        } @finally {
+            pt_leave_internal_scope();
+        }
     } else {
         b = [self pm_ps_initWithURL:resolved];
     }
@@ -824,26 +1458,20 @@ PS_DEF_BUNDLE_URL_HOOK(pm_ps_appStoreReceiptURL)
 }
 
 static NSDictionary<NSString *, id> *ps_sanitize_bundle_info_dict(NSDictionary<NSString *, id> *orig, const void *caller) {
-    if (orig != nil && ps_is_app_bypass_caller(caller) && pt_info_dict_needs_sanitize(orig)) {
-        NSDictionary<NSString *, id> *clean = [orig isKindOfClass:[NSMutableDictionary class]]
-            ? pt_build_sanitized_mutable_info_dict(orig)
-            : pt_build_sanitized_info_dict(orig);
-        if (clean != nil) {
-            return clean;
-        }
+    if (orig != nil) {
+        return pt_sanitize_bundle_info_dict_cached(orig, caller);
     }
     return orig;
 }
 
 static BOOL ps_lookup_sanitized_info_dict_key(NSDictionary<NSString *, id> *raw,
                                               NSString *key,
+                                              const void *caller,
                                               id __autoreleasing *outVal) {
     if (raw == nil) {
         return NO;
     }
-    NSDictionary<NSString *, id> *clean = pt_info_dict_needs_sanitize(raw)
-        ? pt_build_sanitized_info_dict(raw)
-        : raw;
+    NSDictionary<NSString *, id> *clean = pt_sanitize_bundle_info_dict_cached(raw, caller);
     if (clean != nil && clean[key] != nil) {
         *outVal = clean[key];
         return YES;
@@ -875,11 +1503,11 @@ static BOOL ps_lookup_sanitized_info_dict_key(NSDictionary<NSString *, id> *raw,
     if (key != nil && ps_is_app_bypass_caller(caller)) {
         id resolved = nil;
         NSDictionary<NSString *, id> *loc = PS_CALL_IN_INTERNAL_SCOPE(needsInternal, [self pm_ps_localizedInfoDictionary]);
-        if (ps_lookup_sanitized_info_dict_key(loc, key, &resolved)) {
+        if (ps_lookup_sanitized_info_dict_key(loc, key, caller, &resolved)) {
             return resolved;
         }
         NSDictionary<NSString *, id> *rawInfo = PS_CALL_IN_INTERNAL_SCOPE(needsInternal, [self pm_ps_infoDictionary]);
-        if (ps_lookup_sanitized_info_dict_key(rawInfo, key, &resolved)) {
+        if (ps_lookup_sanitized_info_dict_key(rawInfo, key, caller, &resolved)) {
             return resolved;
         }
     }
@@ -1422,18 +2050,19 @@ PS_DEF_PI_PHYSICAL_MEM(pm_pi_physicalMemory)
 PS_DEF_PI_PHYSICAL_MEM(pm_swift_pi_physicalMemory)
 
 __attribute__((visibility("hidden"))) BOOL ps_get_cached_ios_sysver(NSOperatingSystemVersion *outVer, NSString * __autoreleasing *outVerString) {
-    const char *ovBuild = NULL;
-    const char *ovVer = pt_get_reported_ios_version_override(&ovBuild);
-    if (ovVer != NULL) {
+    const char *effBuild = NULL;
+    const char *effVer = NULL;
+    pt_get_effective_ios_version_and_build(&effVer, &effBuild);
+    if (effVer != NULL && effVer[0] != '\0') {
         int maj = 0, min = 0, pat = 0;
-        if (sscanf(ovVer, "%d.%d.%d", &maj, &min, &pat) >= 1 && maj > 0) {
+        if (sscanf(effVer, "%d.%d.%d", &maj, &min, &pat) >= 1 && maj > 0) {
             if (outVer != NULL) {
                 *outVer = (NSOperatingSystemVersion){ maj, min, pat };
             }
             if (outVerString != NULL) {
-                NSString *verStr = [NSString stringWithUTF8String:ovVer];
-                if (ovBuild != NULL && ovBuild[0] != '\0') {
-                    NSString *buildStr = [NSString stringWithUTF8String:ovBuild];
+                NSString *verStr = [NSString stringWithUTF8String:effVer];
+                if (effBuild != NULL && effBuild[0] != '\0') {
+                    NSString *buildStr = [NSString stringWithUTF8String:effBuild];
                     *outVerString = [NSString stringWithFormat:@"Version %@ (Build %@)",
                                      verStr ?: @"18.3", buildStr ?: @"22D63"];
                 } else {
@@ -1448,44 +2077,49 @@ __attribute__((visibility("hidden"))) BOOL ps_get_cached_ios_sysver(NSOperatingS
     static NSString *s_fullVerString = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        NSDictionary *sysVer = [NSDictionary dictionaryWithContentsOfFile:@"/System/Library/CoreServices/SystemVersion.plist"];
-        NSString *verStr = nil;
-        NSString *iosVer = sysVer[@"iOSSupportVersion"];
-        if (!([iosVer isKindOfClass:[NSString class]] && iosVer.length > 0)) {
-            const char *fallbackCStr = pt_get_spoofed_ios_version_cstr();
-            if (fallbackCStr != NULL && fallbackCStr[0] != '\0') {
-                iosVer = [NSString stringWithUTF8String:fallbackCStr];
-            }
-        }
-        if ([iosVer isKindOfClass:[NSString class]] && iosVer.length > 0) {
-            verStr = [iosVer copy];
-            NSArray<NSString *> *parts = [iosVer componentsSeparatedByString:@"."];
-            if (parts.count >= 1) {
-                s_iosVer.majorVersion = [parts[0] integerValue];
-                s_iosVer.minorVersion = (parts.count >= 2) ? [parts[1] integerValue] : 0;
-                s_iosVer.patchVersion = (parts.count >= 3) ? [parts[2] integerValue] : 0;
-                s_hasParsedVer = (s_iosVer.majorVersion > 0);
-            }
-        }
-        NSString *buildStr = sysVer[@"ProductBuildVersion"];
-        if ([buildStr isKindOfClass:[NSString class]] && buildStr.length > 0) {
-            char sanitizedBuild[64] = {0};
-            if (pt_sanitize_ios_build_version_cstr(buildStr.UTF8String,
-                                                   verStr.UTF8String,
-                                                   sanitizedBuild,
-                                                   sizeof(sanitizedBuild))) {
-                NSString *mapped = [NSString stringWithUTF8String:sanitizedBuild];
-                if (mapped.length > 0) {
-                    buildStr = mapped;
+        pt_enter_internal_scope();
+        @try {
+            NSDictionary *sysVer = [NSDictionary dictionaryWithContentsOfFile:@"/System/Library/CoreServices/SystemVersion.plist"];
+            NSString *verStr = nil;
+            NSString *iosVer = sysVer[@"iOSSupportVersion"];
+            if (!([iosVer isKindOfClass:[NSString class]] && iosVer.length > 0)) {
+                const char *fallbackCStr = pt_get_spoofed_ios_version_cstr();
+                if (fallbackCStr != NULL && fallbackCStr[0] != '\0') {
+                    iosVer = [NSString stringWithUTF8String:fallbackCStr];
                 }
             }
-        } else {
-            buildStr = nil;
-        }
-        if (verStr.length > 0) {
-            s_fullVerString = (buildStr.length > 0)
-                ? [NSString stringWithFormat:@"Version %@ (Build %@)", verStr, buildStr]
-                : [NSString stringWithFormat:@"Version %@", verStr];
+            if ([iosVer isKindOfClass:[NSString class]] && iosVer.length > 0) {
+                verStr = [iosVer copy];
+                NSArray<NSString *> *parts = [iosVer componentsSeparatedByString:@"."];
+                if (parts.count >= 1) {
+                    s_iosVer.majorVersion = [parts[0] integerValue];
+                    s_iosVer.minorVersion = (parts.count >= 2) ? [parts[1] integerValue] : 0;
+                    s_iosVer.patchVersion = (parts.count >= 3) ? [parts[2] integerValue] : 0;
+                    s_hasParsedVer = (s_iosVer.majorVersion > 0);
+                }
+            }
+            NSString *buildStr = sysVer[@"ProductBuildVersion"];
+            if ([buildStr isKindOfClass:[NSString class]] && buildStr.length > 0) {
+                char sanitizedBuild[64] = {0};
+                if (pt_sanitize_ios_build_version_cstr(buildStr.UTF8String,
+                                                       verStr.UTF8String,
+                                                       sanitizedBuild,
+                                                       sizeof(sanitizedBuild))) {
+                    NSString *mapped = [NSString stringWithUTF8String:sanitizedBuild];
+                    if (mapped.length > 0) {
+                        buildStr = mapped;
+                    }
+                }
+            } else {
+                buildStr = nil;
+            }
+            if (verStr.length > 0) {
+                s_fullVerString = (buildStr.length > 0)
+                    ? [NSString stringWithFormat:@"Version %@ (Build %@)", verStr, buildStr]
+                    : [NSString stringWithFormat:@"Version %@", verStr];
+            }
+        } @finally {
+            pt_leave_internal_scope();
         }
     });
     if (outVer != NULL && s_hasParsedVer) {
@@ -1553,32 +2187,32 @@ static NSString *ps_sanitize_process_name(NSString *orig) {
 
 #define PS_DEF_PI_OS_VER_STR(selName) \
 - (NSString *) selName { \
-    if (pt_is_bypass_enabled() && pt_is_availability_app_caller(__builtin_return_address(0))) { \
+    if (pt_is_bypass_enabled() && pt_is_processinfo_osver_app_caller(__builtin_return_address(0))) { \
         return ps_spoofed_os_version_string((NSProcessInfo *)self); \
     } \
-    return [self selName]; \
+    return PS_CALL_IN_INTERNAL_SCOPE(YES, [self selName]); \
 }
 
 #define PS_DEF_PI_OS_VER(selName) \
 - (NSOperatingSystemVersion) selName { \
-    if (pt_is_bypass_enabled() && pt_is_availability_app_caller(__builtin_return_address(0))) { \
+    if (pt_is_bypass_enabled() && pt_is_processinfo_osver_app_caller(__builtin_return_address(0))) { \
         NSOperatingSystemVersion ver = {0, 0, 0}; \
         if (ps_get_cached_ios_sysver(&ver, NULL)) { \
             return ver; \
         } \
     } \
-    return [self selName]; \
+    return PS_CALL_IN_INTERNAL_SCOPE(YES, [self selName]); \
 }
 
 #define PS_DEF_PI_OS_AT_LEAST(selName) \
 - (BOOL) selName:(NSOperatingSystemVersion)version { \
-    if (pt_is_bypass_enabled() && pt_is_availability_app_caller(__builtin_return_address(0))) { \
+    if (pt_is_bypass_enabled() && pt_is_processinfo_osver_app_caller(__builtin_return_address(0))) { \
         NSOperatingSystemVersion ver = {0, 0, 0}; \
         if (ps_get_cached_ios_sysver(&ver, NULL)) { \
             return ps_os_version_at_least(ver, version); \
         } \
     } \
-    return [self selName:version]; \
+    return PS_CALL_IN_INTERNAL_SCOPE(YES, [self selName:version]); \
 }
 
 #define PS_DEF_PI_PROCESS_NAME(selName) \
@@ -1708,6 +2342,78 @@ static NSString *ps_rewrite_app_group_domain_if_app(NSString *domain, BOOL isApp
         return 0;
     }
     return [self pm_ps_integerForKey:defaultName];
+}
+
+- (float) pm_ps_floatForKey:(NSString *)defaultName {
+    if (ps_is_app_bypass_caller(__builtin_return_address(0)) &&
+        ps_is_hidden_user_default_key(defaultName)) {
+        return 0.0f;
+    }
+    return [self pm_ps_floatForKey:defaultName];
+}
+
+- (double) pm_ps_doubleForKey:(NSString *)defaultName {
+    if (ps_is_app_bypass_caller(__builtin_return_address(0)) &&
+        ps_is_hidden_user_default_key(defaultName)) {
+        return 0.0;
+    }
+    return [self pm_ps_doubleForKey:defaultName];
+}
+
+#define PS_DEF_UD_OBJ_GETTER(retType, selName) \
+- (retType) pm_ps_##selName:(NSString *)defaultName { \
+    BOOL isAppCaller = ps_is_app_bypass_caller(__builtin_return_address(0)); \
+    if (isAppCaller && ps_is_hidden_user_default_key(defaultName)) { \
+        return nil; \
+    } \
+    retType val = [self pm_ps_##selName:defaultName]; \
+    if (isAppCaller && ps_user_default_val_leaks_host_user(val)) { \
+        return nil; \
+    } \
+    return val; \
+}
+
+PS_DEF_UD_OBJ_GETTER(NSString *, stringForKey)
+PS_DEF_UD_OBJ_GETTER(NSArray *, arrayForKey)
+PS_DEF_UD_OBJ_GETTER(NSData *, dataForKey)
+PS_DEF_UD_OBJ_GETTER(NSArray<NSString *> *, stringArrayForKey)
+PS_DEF_UD_OBJ_GETTER(NSURL *, URLForKey)
+#undef PS_DEF_UD_OBJ_GETTER
+
+- (NSDictionary<NSString *, id> *) pm_ps_dictionaryForKey:(NSString *)defaultName {
+    BOOL isAppCaller = ps_is_app_bypass_caller(__builtin_return_address(0));
+    if (isAppCaller && ps_is_hidden_user_default_key(defaultName)) {
+        return nil;
+    }
+    NSDictionary<NSString *, id> *dict = [self pm_ps_dictionaryForKey:defaultName];
+    if (dict != nil && isAppCaller) {
+        return ps_sanitize_user_defaults_dict(dict);
+    }
+    return dict;
+}
+
+- (id) pm_ps_valueForKey:(NSString *)key {
+    BOOL isAppCaller = ps_is_app_bypass_caller(__builtin_return_address(0));
+    if (isAppCaller && ps_is_hidden_user_default_key(key)) {
+        return nil;
+    }
+    id val = [self pm_ps_valueForKey:key];
+    if (isAppCaller && ps_user_default_val_leaks_host_user(val)) {
+        return nil;
+    }
+    return val;
+}
+
+- (void) pm_ps_ud_addSuiteNamed:(NSString *)suiteName {
+    NSString *effectiveSuite = ps_rewrite_app_group_domain_if_app(
+        suiteName, !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0)));
+    [self pm_ps_ud_addSuiteNamed:effectiveSuite];
+}
+
+- (void) pm_ps_ud_removeSuiteNamed:(NSString *)suiteName {
+    NSString *effectiveSuite = ps_rewrite_app_group_domain_if_app(
+        suiteName, !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0)));
+    [self pm_ps_ud_removeSuiteNamed:effectiveSuite];
 }
 
 #pragma clang diagnostic push
@@ -2025,7 +2731,9 @@ static BOOL ps_is_filtered_notification_name(NSNotificationName name) {
         return (pt_is_bypass_enabled() || ps_should_disable_builtin_mouse_events());
     }
     return (pt_is_bypass_enabled() &&
-            ([name isEqualToString:UIWindowDidBecomeKeyNotification] ||
+            ([name hasPrefix:@"NSWindow"] ||
+             [name hasPrefix:@"NSApplication"] ||
+             [name isEqualToString:UIWindowDidBecomeKeyNotification] ||
              [name isEqualToString:UIWindowDidResignKeyNotification] ||
              [name isEqualToString:UIWindowDidBecomeVisibleNotification] ||
              [name isEqualToString:UIWindowDidBecomeHiddenNotification] ||
@@ -2060,7 +2768,9 @@ static BOOL ps_should_suppress_notification_for_app(NSNotification *note) {
     if (name == nil) {
         return NO;
     }
-    if ([name isEqualToString:NSProcessInfoThermalStateDidChangeNotification]) {
+    if ([name hasPrefix:@"NSWindow"] ||
+        [name hasPrefix:@"NSApplication"] ||
+        [name isEqualToString:NSProcessInfoThermalStateDidChangeNotification]) {
         return YES;
     }
     if ([name isEqualToString:UIWindowDidBecomeKeyNotification] ||
@@ -2300,6 +3010,54 @@ PS_DEF_BYPASS_GETTER(id, pm_ps_scene_sizeRestrictions, YES, nil)
 
 PS_DEF_BYPASS_GETTER(BOOL, pm_ps_app_supportsMultipleScenes, ps_is_iphone_device_model(), NO)
 
+- (NSSet<UIScene *> *) pm_ps_app_connectedScenes {
+    NSSet<UIScene *> *orig = [self pm_ps_app_connectedScenes];
+    if (orig.count == 0 ||
+        [PTSafeMode isActive] ||
+        ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+        return orig;
+    }
+    NSMutableSet<UIScene *> *filtered = nil;
+    for (UIScene *scene in orig) {
+        if (ps_is_non_application_bridged_scene(scene)) {
+            if (filtered == nil) {
+                filtered = [NSMutableSet setWithCapacity:orig.count];
+                for (UIScene *prev in orig) {
+                    if (prev == scene) break;
+                    [filtered addObject:prev];
+                }
+            }
+        } else if (filtered != nil) {
+            [filtered addObject:scene];
+        }
+    }
+    return filtered ?: orig;
+}
+
+- (NSSet<UISceneSession *> *) pm_ps_app_openSessions {
+    NSSet<UISceneSession *> *orig = [self pm_ps_app_openSessions];
+    if (orig.count == 0 ||
+        [PTSafeMode isActive] ||
+        ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+        return orig;
+    }
+    NSMutableSet<UISceneSession *> *filtered = nil;
+    for (UISceneSession *session in orig) {
+        if (ps_is_non_application_bridged_scene_session(session)) {
+            if (filtered == nil) {
+                filtered = [NSMutableSet setWithCapacity:orig.count];
+                for (UISceneSession *prev in orig) {
+                    if (prev == session) break;
+                    [filtered addObject:prev];
+                }
+            }
+        } else if (filtered != nil) {
+            [filtered addObject:session];
+        }
+    }
+    return filtered ?: orig;
+}
+
 - (void) pm_ps_app_requestSceneSessionDestruction:(id)sceneSession
                                           options:(id)options
                                      errorHandler:(void (^)(NSError * _Nonnull))errorHandler {
@@ -2372,9 +3130,11 @@ static NSDictionary *ps_sanitize_process_environment(NSDictionary *orig) {
 PS_DEF_PI_ENV(pm_environment)
 PS_DEF_PI_ENV(pm_swift_environment)
 
-PS_DEF_PI_BYPASS_PAIR(NSString *, pm_hostName, pm_swift_hostName, pt_get_spoofed_device_is_ipad() ? @"iPad" : @"iPhone")
+PS_DEF_PI_BYPASS_PAIR(NSString *, pm_hostName, pm_swift_hostName, pt_get_spoofed_device_is_ipad() ? @"iPad.local" : @"iPhone.local")
 PS_DEF_PI_BYPASS_PAIR(NSString *, pm_userName, pm_swift_userName, @"mobile")
 PS_DEF_PI_BYPASS_PAIR(NSString *, pm_fullUserName, pm_swift_fullUserName, @"Mobile User")
+PS_DEF_PI_BYPASS_PAIR(NSString *, pm_ps_userHomeDirectory, pm_ps_swift_userHomeDirectory,
+                       ps_cstr_or_default_nsstring(pt_get_virtual_home_cstr(), @"/var/mobile"))
 
 static NSArray<NSString *> *ps_sanitize_process_arguments(NSArray<NSString *> *orig) {
     NSUInteger count = orig.count;
@@ -2440,12 +3200,8 @@ PS_DEF_PI_ARGS(pm_swift_arguments)
                                 withConfiguration:(UIImageConfiguration *)configuration
                                      allowPrivate:(BOOL)allowPrivate {
     if (name.length > 0 &&
-        pt_is_compat13_7_active() &&
-        ps_is_app_bypass_caller(__builtin_return_address(0))) {
-        const char *cname = [name UTF8String];
-        if (cname != NULL && pt_is_post13_7_sf_symbol_name_cstr(cname)) {
-            return nil;
-        }
+        pt_should_hide_sf_symbol_for_caller([name UTF8String], __builtin_return_address(0))) {
+        return nil;
     }
     return [self pm_ps_uiimage_priv_systemImageNamed:name
                                    withConfiguration:configuration
@@ -2597,6 +3353,7 @@ void ps_load_environment_bypass_hooks(void) {
         { "processName", "pm_ps_processName", "pm_ps_swift_processName", PS_PI_SWIZZLE },
         { "userName", "pm_userName", "pm_swift_userName", PS_PI_SWIZZLE },
         { "fullUserName", "pm_fullUserName", "pm_swift_fullUserName", PS_PI_SWIZZLE },
+        { "userHomeDirectory", "pm_ps_userHomeDirectory", "pm_ps_swift_userHomeDirectory", PS_PI_SWIZZLE },
         { "arguments", "pm_arguments", "pm_swift_arguments", PS_PI_SWIZZLE },
         { "operatingSystemVersion", "pm_ps_operatingSystemVersion", "pm_ps_swift_operatingSystemVersion", PS_PI_BASE_OWN_ONLY },
         { "isOperatingSystemAtLeastVersion:", "pm_ps_isOperatingSystemAtLeastVersion:", "pm_ps_swift_isOperatingSystemAtLeastVersion:", PS_PI_BASE_OWN_ONLY },
@@ -2653,7 +3410,18 @@ void ps_load_environment_bypass_hooks(void) {
 
     static const ps_static_hook_entry_t kEnvHooksBeforeScene[] = {
         PS_SH_INST("NSUserDefaults", "initWithSuiteName:", "pm_ps_ud_initWithSuiteName:"),
+        PS_SH_INST(NULL, "addSuiteNamed:", "pm_ps_ud_addSuiteNamed:"),
+        PS_SH_INST(NULL, "removeSuiteNamed:", "pm_ps_ud_removeSuiteNamed:"),
         PS_SH_INST(NULL, "objectForKey:", "pm_ps_objectForKey:"),
+        PS_SH_INST(NULL, "valueForKey:", "pm_ps_valueForKey:"),
+        PS_SH_INST(NULL, "stringForKey:", "pm_ps_stringForKey:"),
+        PS_SH_INST(NULL, "arrayForKey:", "pm_ps_arrayForKey:"),
+        PS_SH_INST(NULL, "dictionaryForKey:", "pm_ps_dictionaryForKey:"),
+        PS_SH_INST(NULL, "dataForKey:", "pm_ps_dataForKey:"),
+        PS_SH_INST(NULL, "stringArrayForKey:", "pm_ps_stringArrayForKey:"),
+        PS_SH_INST(NULL, "URLForKey:", "pm_ps_URLForKey:"),
+        PS_SH_INST(NULL, "floatForKey:", "pm_ps_floatForKey:"),
+        PS_SH_INST(NULL, "doubleForKey:", "pm_ps_doubleForKey:"),
         PS_SH_INST(NULL, "boolForKey:", "pm_ps_boolForKey:"),
         PS_SH_INST(NULL, "integerForKey:", "pm_ps_integerForKey:"),
         PS_SH_INST(NULL, "persistentDomainNames", "pm_ps_persistentDomainNames"),
@@ -2666,6 +3434,8 @@ void ps_load_environment_bypass_hooks(void) {
         PS_SH_INST("CALayer", "sublayers", "pm_ps_layer_sublayers"),
         PS_SH_INST("UIApplication", "windows", "pm_ps_app_windows"),
         PS_SH_INST(NULL, "keyWindow", "pm_ps_app_keyWindow"),
+        PS_SH_INST(NULL, "connectedScenes", "pm_ps_app_connectedScenes"),
+        PS_SH_INST(NULL, "openSessions", "pm_ps_app_openSessions"),
         PS_SH_INST(NULL, "supportsMultipleScenes", "pm_ps_app_supportsMultipleScenes"),
         PS_SH_INST("UIWindowScene", "windows", "pm_ps_scene_windows"),
         PS_SH_INST(NULL, "keyWindow", "pm_ps_scene_keyWindow"),
@@ -2753,6 +3523,7 @@ static void ps_install_dynamic_system_bundle_hooks_internal(BOOL force) {
             ps_install_corelocation_hooks_if_loaded();
             ps_install_framework_compat_hooks_if_loaded();
             ps_install_app_attest_hooks_if_loaded();
+            ps_install_game_controller_hooks_if_loaded();
         }
         if (installBypassHooks) {
             ps_install_uifont_hooks_if_loaded();
@@ -2763,7 +3534,6 @@ static void ps_install_dynamic_system_bundle_hooks_internal(BOOL force) {
             ps_install_coretelephony_hooks_if_loaded();
             ps_install_coremotion_hooks_if_loaded();
             ps_install_local_auth_hooks_if_loaded();
-            ps_install_game_controller_hooks_if_loaded();
             ps_install_jscontext_hooks_if_loaded();
         }
     } while (s_tls_needs_rescan);
@@ -2813,6 +3583,95 @@ void ps_enable_dynamic_feature_hooks(void) {
 }
 
 
+typedef id (*ps_next_responder_imp_t)(id, SEL);
+static ps_next_responder_imp_t s_orig_nextResponder[6];
+
+static id ps_hook_nextResponder_at(size_t idx, id self, SEL _cmd, const void *caller) {
+    ps_next_responder_imp_t origIMP = (idx < 6U) ? s_orig_nextResponder[idx] : NULL;
+    id next = (origIMP != NULL) ? origIMP(self, _cmd) : nil;
+    if (next == nil ||
+        [PTSafeMode isActive] ||
+        !pt_is_bypass_enabled() ||
+        ps_is_effective_system_or_playtools_caller(caller)) {
+        return next;
+    }
+    pt_enter_internal_scope();
+    @try {
+        for (int hops = 0; hops < 32 && next != nil; hops++) {
+            Class ncls = object_getClass(next);
+            const char *cname = (ncls != Nil) ? class_getName(ncls) : NULL;
+            if (ncls == Nil || !pt_should_hide_resolved_objc_class(cname, ncls)) {
+                break;
+            }
+            if (![next respondsToSelector:@selector(nextResponder)]) {
+                next = nil;
+                break;
+            }
+            id hop = ((id (*)(id, SEL))objc_msgSend)(next, _cmd);
+            if (hop == next) {
+                next = nil;
+                break;
+            }
+            next = hop;
+        }
+    } @finally {
+        pt_leave_internal_scope();
+    }
+    return next;
+}
+
+#define PS_DEF_NEXT_RESPONDER_HOOK(IDX) \
+    static id ps_hook_nextResponder_##IDX(id self, SEL _cmd) { \
+        return ps_hook_nextResponder_at(IDX, self, _cmd, __builtin_return_address(0)); \
+    }
+
+PS_DEF_NEXT_RESPONDER_HOOK(0)
+PS_DEF_NEXT_RESPONDER_HOOK(1)
+PS_DEF_NEXT_RESPONDER_HOOK(2)
+PS_DEF_NEXT_RESPONDER_HOOK(3)
+PS_DEF_NEXT_RESPONDER_HOOK(4)
+PS_DEF_NEXT_RESPONDER_HOOK(5)
+#undef PS_DEF_NEXT_RESPONDER_HOOK
+
+static void ps_install_next_responder_hooks(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        static const char *const kResponderClasses[6] = {
+            "UIResponder",
+            "UIView",
+            "UIViewController",
+            "UIWindow",
+            "UIWindowScene",
+            "UIApplication",
+        };
+        static const IMP kHookIMPs[6] = {
+            (IMP)ps_hook_nextResponder_0,
+            (IMP)ps_hook_nextResponder_1,
+            (IMP)ps_hook_nextResponder_2,
+            (IMP)ps_hook_nextResponder_3,
+            (IMP)ps_hook_nextResponder_4,
+            (IMP)ps_hook_nextResponder_5,
+        };
+        SEL nrSel = @selector(nextResponder);
+        for (size_t i = 0; i < 6; i++) {
+            Class cls = objc_getClass(kResponderClasses[i]);
+            if (cls == Nil) {
+                continue;
+            }
+            Method m = class_getInstanceMethod(cls, nrSel);
+            if (m == NULL) {
+                continue;
+            }
+            Class superCls = class_getSuperclass(cls);
+            Method superM = (superCls != Nil) ? class_getInstanceMethod(superCls, nrSel) : NULL;
+            if (superM != NULL && method_getImplementation(m) == method_getImplementation(superM)) {
+                continue;
+            }
+            ps_replace_imp_with_backup(cls, nrSel, kHookIMPs[i], (IMP *)&s_orig_nextResponder[i], NO);
+        }
+    });
+}
+
 __attribute__((visibility("hidden")))
 void ps_install_system_jailbreak_bypass_hooks(void) {
     static const ps_static_hook_entry_t kPreReflectionHooks[] = {
@@ -2827,10 +3686,27 @@ void ps_install_system_jailbreak_bypass_hooks(void) {
         PS_SH_INST(NULL, "setProximityMonitoringEnabled:", "pm_ps_setProximityMonitoringEnabled:"),
         PS_SH_INST(NULL, "isProximityMonitoringEnabled", "pm_ps_isProximityMonitoringEnabled"),
         PS_SH_INST(NULL, "proximityState", "pm_ps_proximityState"),
+        PS_SH_INST(NULL, "_feedbackSupportLevel", "pm_ps_feedbackSupportLevel"),
         PS_SH_INST("UITraitCollection", "userInterfaceIdiom", "pm_hook_traitUserInterfaceIdiom"),
         PS_SH_INST(NULL, "description", "pm_hook_traitDescription"),
-        PS_SH_INST(NULL, "displayGamut", "pm_hook_traitDisplayGamut"),
         PS_SH_INST(NULL, "sceneCaptureState", "pm_hook_traitSceneCaptureState"),
+        PS_SH_CLS(NULL, "currentTraitCollection", "pm_ps_tc_currentTraitCollection"),
+        PS_SH_INST(NULL, "performAsCurrentTraitCollection:", "pm_ps_tc_performAsCurrentTraitCollection:"),
+        PS_SH_INST("UIScreen", "traitCollection", "pm_ps_screen_traitCollection"),
+        PS_SH_INST("UIWindowScene", "traitCollection", "pm_ps_scene_traitCollection"),
+        PS_SH_INST("UIWindow", "traitCollection", "pm_ps_window_traitCollection"),
+        PS_SH_INST(NULL, "safeAreaInsets", "pm_ps_window_safeAreaInsets"),
+        PS_SH_INST("UIView", "traitCollection", "pm_ps_view_traitCollection"),
+        PS_SH_INST(NULL, "safeAreaInsets", "pm_ps_view_safeAreaInsets"),
+        PS_SH_INST(NULL, "setContentScaleFactor:", "pm_ps_view_setContentScaleFactor:"),
+        PS_SH_INST(NULL, "contentScaleFactor", "pm_ps_view_contentScaleFactor"),
+        PS_SH_INST("UILayoutGuide", "layoutFrame", "pm_ps_layoutGuide_layoutFrame"),
+        PS_SH_INST("UIViewController", "traitCollection", "pm_ps_vc_traitCollection"),
+        PS_SH_INST("UIPresentationController", "traitCollection", "pm_ps_pc_traitCollection"),
+        PS_SH_INST("CALayer", "setContentsScale:", "pm_ps_layer_setContentsScale:"),
+        PS_SH_INST(NULL, "contentsScale", "pm_ps_layer_contentsScale"),
+        PS_SH_INST("UIStatusBarManager", "statusBarFrame", "pm_ps_sbm_statusBarFrame"),
+        PS_SH_INST(NULL, "isStatusBarHidden", "pm_ps_sbm_isStatusBarHidden"),
         PS_SH_CLS("UIImage", "systemImageNamed:", "pm_ps_uiimage_systemImageNamed:"),
         PS_SH_CLS(NULL, "systemImageNamed:withConfiguration:", "pm_ps_uiimage_systemImageNamed:withConfiguration:"),
         PS_SH_CLS(NULL, "systemImageNamed:compatibleWithTraitCollection:", "pm_ps_uiimage_systemImageNamed:compatibleWithTraitCollection:"),
@@ -2853,6 +3729,10 @@ void ps_install_system_jailbreak_bypass_hooks(void) {
         PS_SH_CLS("NSTimeZone", "timeZoneDataVersion", "pm_ps_tz_timeZoneDataVersion"),
         PS_SH_REPLACE_INST("RNDeviceInfo", "getDeviceType", "pm_hook_deviceType"),
         PS_SH_SAME_INST("UIApplication", "canOpenURL:"),
+        PS_SH_INST(NULL, "openURL:options:completionHandler:", "pm_ps_openURL:options:completionHandler:"),
+        PS_SH_INST(NULL, "openURL:", "pm_ps_openURL:"),
+        PS_SH_INST(NULL, "statusBarFrame", "pm_ps_app_statusBarFrame"),
+        PS_SH_INST(NULL, "isStatusBarHidden", "pm_ps_app_isStatusBarHidden"),
         PS_SH_SAME_INST("NSFileManager", "fileExistsAtPath:"),
         PS_SH_SAME_INST(NULL, "fileExistsAtPath:isDirectory:"),
         PS_SH_SAME_INST(NULL, "isReadableFileAtPath:"),
@@ -2900,6 +3780,10 @@ void ps_install_system_jailbreak_bypass_hooks(void) {
         PS_SH_SAME_INST(NULL, "URLByStandardizingPath"),
         PS_SH_SAME_INST(NULL, "filePathURL"),
         PS_SH_SAME_INST(NULL, "fileReferenceURL"),
+        PS_SH_SAME_CLS(NULL, "resourceValuesForKeys:fromBookmarkData:"),
+        PS_SH_SAME_CLS(NULL, "URLByResolvingBookmarkData:options:relativeToURL:bookmarkDataIsStale:error:"),
+        PS_SH_SAME_INST(NULL, "initByResolvingBookmarkData:options:relativeToURL:bookmarkDataIsStale:error:"),
+        PS_SH_SAME_INST(NULL, "bookmarkDataWithOptions:includingResourceValuesForKeys:relativeToURL:error:"),
         PS_SH_INST("NSURLDirectoryEnumerator", "nextObject", "pm_urlDirEnumeratorNextObject"),
         PS_SH_INST("NSAllDescendantPathsEnumerator", "nextObject", "pm_ps_allDescendantNextObject"),
         PS_SH_SAME_INST("NSString", "stringByExpandingTildeInPath"),
@@ -2984,4 +3868,5 @@ void ps_install_system_jailbreak_bypass_hooks(void) {
     ps_apply_init_collection_hooks(kArrTargets, PS_ARRAY_COUNT(kArrTargets), "pm_arr_");
     static const char *const kDictTargets[] = { "__NSPlaceholderDictionary", "NSMutableDictionary", "NSDictionary" };
     ps_apply_init_collection_hooks(kDictTargets, PS_ARRAY_COUNT(kDictTargets), "pm_dict_");
+    ps_install_next_responder_hooks();
 }

@@ -9,13 +9,12 @@ import Security
 
 struct PlayedAppleDBConstants {
     // https://developer.apple.com/documentation/security/keychain_services/keychain_items/item_class_keys_and_values
-    // Synchronizable does not matter.
     nonisolated(unsafe) static let primaries = [
         kSecClassGenericPassword: [
             kSecAttrAccessGroup,
             kSecAttrAccount,
-            kSecAttrService
-            // kSecAttrSynchronizable
+            kSecAttrService,
+            kSecAttrSynchronizable
         ],
         kSecClassInternetPassword: [
             kSecAttrAccessGroup,
@@ -25,15 +24,15 @@ struct PlayedAppleDBConstants {
             kSecAttrPort,
             kSecAttrProtocol,
             kSecAttrSecurityDomain,
-            kSecAttrServer
-            // kSecAttrSynchronizable
+            kSecAttrServer,
+            kSecAttrSynchronizable
         ],
         kSecClassCertificate: [
             kSecAttrAccessGroup,
             kSecAttrCertificateType,
             kSecAttrIssuer,
-            kSecAttrSerialNumber
-            // kSecAttrSynchronizable
+            kSecAttrSerialNumber,
+            kSecAttrSynchronizable
         ],
         kSecClassKey: [
             kSecAttrAccessGroup,
@@ -42,15 +41,15 @@ struct PlayedAppleDBConstants {
             kSecAttrEffectiveKeySize,
             kSecAttrKeyClass,
             kSecAttrKeySizeInBits,
-            kSecAttrKeyType
-            // kSecAttrSynchronizable
+            kSecAttrKeyType,
+            kSecAttrSynchronizable
         ],
         kSecClassIdentity: [
             kSecAttrAccessGroup,
             kSecAttrCertificateType,
             kSecAttrIssuer,
-            kSecAttrSerialNumber
-            // kSecAttrSynchronizable
+            kSecAttrSerialNumber,
+            kSecAttrSynchronizable
         ]
     ]
     nonisolated(unsafe) static let attributes = [
@@ -67,7 +66,7 @@ struct PlayedAppleDBConstants {
             kSecAttrIsInvisible,
             kSecAttrIsNegative,
             kSecAttrGeneric,
-            kSecAttrSynchronizable
+            kSecAttrSyncViewHint
         ],
         kSecClassInternetPassword: [
             kSecAttrAccessControl,
@@ -82,7 +81,7 @@ struct PlayedAppleDBConstants {
             kSecAttrIsInvisible,
             kSecAttrIsNegative,
             kSecAttrGeneric,
-            kSecAttrSynchronizable
+            kSecAttrSyncViewHint
         ],
         kSecClassCertificate: [
             kSecAttrAccessControl,
@@ -94,7 +93,7 @@ struct PlayedAppleDBConstants {
             kSecAttrSubject,
             kSecAttrSubjectKeyID,
             kSecAttrPublicKeyHash,
-            kSecAttrSynchronizable
+            kSecAttrSyncViewHint
         ],
         kSecClassKey: [
             kSecAttrAccessControl,
@@ -112,7 +111,7 @@ struct PlayedAppleDBConstants {
             kSecAttrCanVerify,
             kSecAttrCanWrap,
             kSecAttrCanUnwrap,
-            kSecAttrSynchronizable
+            kSecAttrSyncViewHint
         ],
         kSecClassIdentity: [
             kSecAttrAccessControl,
@@ -140,7 +139,7 @@ struct PlayedAppleDBConstants {
             kSecAttrCanVerify,
             kSecAttrCanWrap,
             kSecAttrCanUnwrap,
-            kSecAttrSynchronizable
+            kSecAttrSyncViewHint
         ]
     ]
     nonisolated(unsafe) static let values = [

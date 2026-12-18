@@ -291,6 +291,97 @@ static int pt_get_spoofed_cpusubfamily(const pt_device_profile_t *profile) {
     return CPUSUBFAMILY_ARM_HP;
 }
 
+static int pt_isa_tier_for_profile(const pt_device_profile_t *profile) {
+    uint32_t cf = (profile != NULL) ? profile->cpufamily : 0U;
+    switch (cf) {
+        case 0x92fb37c8U: // TWISTER (A9X)
+            return 0;
+        case 0x07d34b9fU: // VORTEX_TEMPEST (A12X)
+            return 1;
+        case 0x462504d2U: // LIGHTNING_THUNDER (A13)
+            return 2;
+        case 0x1b588bb3U: // FIRESTORM_ICESTORM (M1)
+            return 3;
+        case 0xda33d83dU: // BLIZZARD_AVALANCHE (A15/M2)
+        case 0x8765edeaU: // EVEREST_SAWTOOTH (A16)
+            return 4;
+        case 0x2876f5b5U: // COLL (A17 Pro)
+            return 5;
+        case 0x6f5129acU: // DONAN (M4)
+        case 0x204526d0U: // TUPAI (A18 Pro)
+            return 6;
+        case 0x1d5a87e8U: // HIDRA (M5)
+        case 0xab345f09U: // THERA (A19 Pro)
+            return 7;
+        default:
+            return 4;
+    }
+}
+
+static BOOL pt_should_clamp_isa_feature_to_zero(const char *sub, int profile_tier) {
+    if (sub == NULL || strncmp(sub, "optional.", 9) != 0) {
+        return NO;
+    }
+    const char *feat = sub + 9;
+    const char *arm_feat = (strncmp(feat, "arm.", 4) == 0) ? (feat + 4) : NULL;
+    typedef struct {
+        const char *name;
+        int min_tier;
+    } pt_isa_cap_entry_t;
+    static const pt_isa_cap_entry_t kISACaps[] = {
+        { "armv8_1_atomics", 1 },
+        { "armv8_2_fhm", 2 },
+        { "armv8_2_sha3", 1 },
+        { "armv8_2_sha512", 1 },
+        { "armv8_3_compnum", 1 },
+        { "arm.FEAT_LSE", 1 },
+        { "arm.FEAT_FP16", 1 },
+        { "arm.FEAT_RDM", 1 },
+        { "arm.FEAT_DotProd", 1 },
+        { "arm.FEAT_SHA3", 1 },
+        { "arm.FEAT_SHA512", 1 },
+        { "arm.FEAT_PAuth", 1 },
+        { "arm.FEAT_PAUTH", 1 },
+        { "arm.FEAT_LRCPC", 1 },
+        { "arm.FEAT_FCMA", 1 },
+        { "arm.FEAT_JSCVT", 1 },
+        { "arm.FEAT_DPB", 1 },
+        { "arm.FEAT_FlagM", 1 },
+        { "arm.FEAT_LRCPC2", 2 },
+        { "arm.FEAT_FlagM2", 2 },
+        { "arm.FEAT_FRINTTS", 2 },
+        { "arm.FEAT_SB", 2 },
+        { "arm.FEAT_SPECRES", 2 },
+        { "arm.FEAT_DIT", 2 },
+        { "arm.FEAT_FHM", 2 },
+        { "arm.FEAT_DPB2", 3 },
+        { "arm.FEAT_SSBS", 3 },
+        { "arm.FEAT_CSV2", 3 },
+        { "arm.FEAT_CSV3", 3 },
+        { "arm.FEAT_BF16", 4 },
+        { "arm.FEAT_I8MM", 4 },
+        { "arm.FEAT_BTI", 4 },
+        { "arm.FEAT_ECV", 4 },
+        { "arm.FEAT_PAuth2", 4 },
+        { "arm.FEAT_FPAC", 4 },
+        { "arm.FEAT_FPACCOMBINE", 4 },
+        { "arm.FEAT_AFP", 5 },
+        { "arm.FEAT_RPRES", 5 },
+        { "arm.FEAT_WFxT", 5 },
+        { "arm.FEAT_SME2p1", 7 },
+        { "arm.FEAT_SME_B16B16", 7 },
+    };
+    for (size_t i = 0; i < sizeof(kISACaps) / sizeof(kISACaps[0]); i++) {
+        if (strcmp(feat, kISACaps[i].name) == 0) {
+            return (profile_tier < kISACaps[i].min_tier);
+        }
+    }
+    if (arm_feat != NULL && strncmp(arm_feat, "FEAT_SME", 8) == 0) {
+        return (profile_tier < 6);
+    }
+    return NO;
+}
+
 #define PT_RET_STR(v) do { *out_ret = pt_write_sysctl_string((v), oldp, oldlenp); return YES; } while (0)
 #define PT_RET_INT(v) do { *out_ret = pt_write_sysctl_int((v), oldp, oldlenp); return YES; } while (0)
 #define PT_RET_U64(v) do { *out_ret = pt_write_sysctl_uint64(oldp, oldlenp, (newlen > 0) ? newp : NULL, (v)); return YES; } while (0)
@@ -337,12 +428,21 @@ static BOOL pt_handle_sysctl_name_inner(const char *name,
         const char *sub = name + 3;
         if (strcmp(sub, "machine") == 0 || strcmp(sub, "product") == 0) PT_RET_STR(DEVICE_MODEL);
         if (strcmp(sub, "model") == 0 || strcmp(sub, "target") == 0 ||
-            strcmp(sub, "targettype") == 0 || strcmp(sub, "jetsam_properties_product_type") == 0) {
+            strcmp(sub, "jetsam_properties_product_type") == 0) {
             PT_RET_STR(OEM_ID);
+        }
+        if (strcmp(sub, "targettype") == 0) {
+            char target_buf[64] = {0};
+            pt_format_target_type(OEM_ID, target_buf, sizeof(target_buf));
+            PT_RET_STR(target_buf[0] != '\0' ? target_buf : OEM_ID);
         }
         if (strcmp(sub, "use_kernelmanagerd") == 0 ||
             (strncmp(sub, "optional.arm.", 13) == 0 && pt_is_compat13_7_active())) {
             PT_RET_ENOENT();
+        }
+        if (strncmp(sub, "optional.", 9) == 0 &&
+            pt_should_clamp_isa_feature_to_zero(sub, pt_isa_tier_for_profile(profile))) {
+            PT_RET_INT(0);
         }
         if (strcmp(sub, "packages") == 0) PT_RET_INT(1);
         if (strcmp(sub, "l1icachesize") == 0) PT_RET_U64(pt_get_spoofed_l1i_cache_size(profile, NO));
@@ -356,7 +456,7 @@ static BOOL pt_handle_sysctl_name_inner(const char *name,
             uint64_t vals[10] = {
                 (uint64_t)profile->cores,
                 1ULL,
-                (uint64_t)(profile->e_cores > 0 ? profile->e_cores : profile->cores)
+                (uint64_t)(profile->p_cores > 0 ? profile->p_cores : profile->cores)
             };
             *out_ret = pt_write_sysctl_uint64_array(oldp, oldlenp, (newlen > 0) ? newp : NULL, vals, 10U);
             return YES;
@@ -384,7 +484,7 @@ static BOOL pt_handle_sysctl_name_inner(const char *name,
         }
         if (strcmp(sub, "cpufamily") == 0) PT_RET_INT((int)profile->cpufamily);
         if (strcmp(sub, "cputype") == 0) PT_RET_INT((int)CPU_TYPE_ARM64);
-        if (strcmp(sub, "cpusubtype") == 0) PT_RET_INT((int)CPU_SUBTYPE_ARM64_ALL);
+        if (strcmp(sub, "cpusubtype") == 0) PT_RET_INT((int)pt_get_spoofed_cpu_subtype(profile));
         if (strcmp(sub, "cpusubfamily") == 0) PT_RET_INT(pt_get_spoofed_cpusubfamily(profile));
         if (strcmp(sub, "pagesize") == 0) PT_RET_INT(16384);
         if (strcmp(sub, "nperflevels") == 0) PT_RET_INT(profile->e_cores > 0 ? 2 : 1);
@@ -1004,7 +1104,42 @@ typedef struct {
     u_char type;
 } pt_rt_msg_prefix_t;
 
-typedef BOOL (*pt_rt_drop_fn_t)(const uint8_t *msg, size_t msglen, u_char type, void *ctx);
+typedef BOOL (*pt_rt_drop_fn_t)(uint8_t *msg, size_t msglen, u_char type, void *ctx);
+
+static void pt_rt_sanitize_kept_msg_macs(uint8_t *msg, size_t msg_len, size_t fixed_hdr_len, int addrs) {
+    if (msg == NULL || addrs == 0 || msg_len <= fixed_hdr_len) {
+        return;
+    }
+    char primary[IFNAMSIZ];
+    pt_get_primary_en_ifname(primary);
+    BOOL is_aliased = (strcmp(primary, "en0") != 0 && strncmp(primary, "en", 2) == 0);
+    uint8_t *cur = msg + fixed_hdr_len;
+    uint8_t *end = msg + msg_len;
+    for (int bit = 1; bit <= addrs && bit <= 0x80; bit <<= 1) {
+        if ((addrs & bit) == 0) {
+            continue;
+        }
+        if ((size_t)(end - cur) < sizeof(struct sockaddr)) {
+            return;
+        }
+        struct sockaddr *sa = (struct sockaddr *)cur;
+        size_t sa_len = (size_t)sa->sa_len;
+        if (sa_len == 0 || (size_t)(end - cur) < sa_len) {
+            return;
+        }
+        if (sa->sa_family == AF_LINK) {
+            if (is_aliased) {
+                pt_alias_sockaddr_dl_ifname((struct sockaddr_dl *)sa, sa_len, primary);
+            }
+            pt_mask_sockaddr_dl_mac((struct sockaddr_dl *)sa, sa_len);
+        }
+        size_t step = (size_t)PT_RT_ROUNDUP((unsigned int)sa_len);
+        if (step > (size_t)(end - cur)) {
+            return;
+        }
+        cur += step;
+    }
+}
 
 static void pt_compact_rt_sysctl_buf(void *buf, size_t *size, pt_rt_drop_fn_t should_drop, void *ctx) {
     if (buf == NULL || size == NULL || *size == 0) {
@@ -1015,7 +1150,7 @@ static void pt_compact_rt_sysctl_buf(void *buf, size_t *size, pt_rt_drop_fn_t sh
     size_t read_pos = 0;
     size_t write_pos = 0;
     while (read_pos + sizeof(pt_rt_msg_prefix_t) <= total) {
-        const uint8_t *msg = base + read_pos;
+        uint8_t *msg = base + read_pos;
         pt_rt_msg_prefix_t pre;
         memcpy(&pre, msg, sizeof(pre));
         size_t msglen = (size_t)pre.msglen;
@@ -1046,13 +1181,16 @@ typedef struct {
     BOOL skip_cur_if;
 } pt_rt_iflist_ctx_t;
 
-static BOOL pt_rt_iflist_drop_cb(const uint8_t *msg, size_t msglen, u_char type, void *vctx) {
+static BOOL pt_rt_iflist_drop_cb(uint8_t *msg, size_t msglen, u_char type, void *vctx) {
     pt_rt_iflist_ctx_t *ctx = (pt_rt_iflist_ctx_t *)vctx;
     #define PT_CHECK_IFINFO(T) \
         if (msglen >= sizeof(T)) { \
             T m; memcpy(&m, msg, sizeof(m)); \
             ctx->skip_cur_if = pt_rt_ifinfo_msg_has_hidden_ifname(msg, msglen, sizeof(T), m.ifm_addrs); \
             pt_u16_list_set_hidden(ctx->hidden_indices, &ctx->hidden_count, 64U, m.ifm_index, ctx->skip_cur_if); \
+            if (!ctx->skip_cur_if) { \
+                pt_rt_sanitize_kept_msg_macs(msg, msglen, sizeof(T), m.ifm_addrs); \
+            } \
             return ctx->skip_cur_if; \
         } \
         ctx->skip_cur_if = NO; \
@@ -1107,7 +1245,7 @@ typedef struct {
     BOOL is_dump2;
 } pt_rt_dump_ctx_t;
 
-static BOOL pt_rt_dump_drop_cb(const uint8_t *msg, size_t msglen, u_char type, void *vctx) {
+static BOOL pt_rt_dump_drop_cb(uint8_t *msg, size_t msglen, u_char type, void *vctx) {
     (void)type;
     pt_rt_dump_ctx_t *ctx = (pt_rt_dump_ctx_t *)vctx;
     size_t min_hdr = ctx->is_dump2 ? sizeof(struct rt_msghdr2) : sizeof(struct rt_msghdr);
@@ -1127,8 +1265,12 @@ static BOOL pt_rt_dump_drop_cb(const uint8_t *msg, size_t msglen, u_char type, v
         rtm_index = rtm.rtm_index;
         rtm_addrs = rtm.rtm_addrs;
     }
-    return (pt_rt_ifindex_is_hidden(rtm_index, ctx->idx_cache) ||
-            pt_rt_ifinfo_msg_has_hidden_ifname(msg, msglen, min_hdr, rtm_addrs));
+    BOOL drop = (pt_rt_ifindex_is_hidden(rtm_index, ctx->idx_cache) ||
+                 pt_rt_ifinfo_msg_has_hidden_ifname(msg, msglen, min_hdr, rtm_addrs));
+    if (!drop) {
+        pt_rt_sanitize_kept_msg_macs(msg, msglen, min_hdr, rtm_addrs);
+    }
+    return drop;
 }
 
 static void pt_compact_rt_dump_sysctl(void *buf, size_t *size, BOOL is_dump2) {
@@ -1147,6 +1289,9 @@ static void pt_sanitize_kinfo_proc(struct kinfo_proc *info, BOOL is_sys) {
     info->kp_proc.p_flag &= ~P_TRACED;
     info->kp_eproc.e_ppid = 1;
     strlcpy(info->kp_eproc.e_login, "mobile", sizeof(info->kp_eproc.e_login));
+    info->kp_eproc.e_ucred.cr_uid = pt_map_spoofed_uid(info->kp_eproc.e_ucred.cr_uid);
+    info->kp_eproc.e_pcred.p_ruid = pt_map_spoofed_uid(info->kp_eproc.e_pcred.p_ruid);
+    info->kp_eproc.e_pcred.p_svuid = pt_map_spoofed_uid(info->kp_eproc.e_pcred.p_svuid);
     info->kp_eproc.e_pcred.p_rgid = pt_map_spoofed_gid(info->kp_eproc.e_pcred.p_rgid);
     info->kp_eproc.e_pcred.p_svgid = pt_map_spoofed_gid(info->kp_eproc.e_pcred.p_svgid);
     size_t max_groups = sizeof(info->kp_eproc.e_ucred.cr_groups) / sizeof(info->kp_eproc.e_ucred.cr_groups[0]);
@@ -1301,6 +1446,90 @@ static const char *pt_lookup_static_mib_name(int root, int leaf) {
     return NULL;
 }
 
+static int pt_handle_sysctl_kern_proc_list(const int *name,
+                                           u_int types,
+                                           void *buf,
+                                           size_t *size,
+                                           void *newp,
+                                           size_t newlen) {
+    if (newp != NULL && newlen > 0) {
+        errno = EPERM;
+        return -1;
+    }
+    if (size == NULL) {
+        errno = EINVAL;
+        return -1;
+    }
+    int subtype = name[2];
+    switch (subtype) {
+        case KERN_PROC_ALL:
+            break;
+        case KERN_PROC_UID:
+        case KERN_PROC_RUID:
+        case KERN_PROC_PGRP:
+        case KERN_PROC_TTY:
+        case KERN_PROC_SESSION:
+        case KERN_PROC_LCID:
+            if (types < 4) {
+                errno = EINVAL;
+                return -1;
+            }
+            break;
+        default:
+            errno = EINVAL;
+            return -1;
+    }
+    struct kinfo_proc self_kp;
+    memset(&self_kp, 0, sizeof(self_kp));
+    size_t kp_sz = sizeof(self_kp);
+    int self_mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)getpid() };
+    if (pt_orig_kernel_sysctl(self_mib, 4, &self_kp, &kp_sz, NULL, 0) != 0 || kp_sz < sizeof(self_kp)) {
+        *size = 0;
+        return 0;
+    }
+    pt_sanitize_kinfo_proc(&self_kp, NO);
+    BOOL matches = YES;
+    int arg = (types >= 4) ? name[3] : 0;
+    switch (subtype) {
+        case KERN_PROC_UID:
+            matches = ((int)self_kp.kp_eproc.e_ucred.cr_uid == arg);
+            break;
+        case KERN_PROC_RUID:
+            matches = ((int)self_kp.kp_eproc.e_pcred.p_ruid == arg);
+            break;
+        case KERN_PROC_PGRP:
+            matches = ((int)self_kp.kp_eproc.e_pgid == arg);
+            break;
+        case KERN_PROC_TTY:
+            matches = ((int)self_kp.kp_eproc.e_tdev == arg);
+            break;
+        case KERN_PROC_SESSION:
+            matches = (getsid(0) == (pid_t)arg);
+            break;
+        case KERN_PROC_LCID:
+            matches = YES;
+            break;
+        default:
+            break;
+    }
+    if (!matches) {
+        *size = 0;
+        return 0;
+    }
+    if (buf == NULL) {
+        *size = sizeof(struct kinfo_proc);
+        return 0;
+    }
+    if (*size < sizeof(struct kinfo_proc)) {
+        *size = sizeof(struct kinfo_proc);
+        errno = ENOMEM;
+        return -1;
+    }
+    memcpy(buf, &self_kp, sizeof(struct kinfo_proc));
+    *size = sizeof(struct kinfo_proc);
+    return 0;
+}
+
 __attribute__((visibility("hidden")))
 int pt_sysctl_with_caller(int *name,
                           u_int types,
@@ -1389,17 +1618,16 @@ int pt_sysctl_with_caller(int *name,
                     return -1;
                 }
             }
-            if (types >= 3 && name[1] == KERN_PROC && name[2] != KERN_PROC_PID && buf == NULL && size != NULL &&
+            if (types >= 3 && name[1] == KERN_PROC && name[2] != KERN_PROC_PID &&
                 pt_is_bypass_enabled() && !pt_sysctl_resolve_is_sys(ret_addr, &is_sys_caller)) {
-                *size = sizeof(struct kinfo_proc);
-                return 0;
+                return pt_handle_sysctl_kern_proc_list(name, types, buf, size, arg0, arg1);
             }
             if (types >= 3 && (name[1] == KERN_PROCARGS || name[1] == KERN_PROCARGS2) &&
                 pt_is_bypass_enabled() && !pt_sysctl_resolve_is_sys(ret_addr, &is_sys_caller)) {
                 return pt_handle_sysctl_procargs(name, types, buf, size);
             }
         }
-        const char *mapped_name = pt_lookup_static_mib_name(name[0], name[1]);
+        const char *mapped_name = (types == 2) ? pt_lookup_static_mib_name(name[0], name[1]) : NULL;
         if (mapped_name == NULL) {
             mapped_name = pt_lookup_mib_name(name, types);
         }
@@ -1474,13 +1702,16 @@ int pt_sysctl_with_caller(int *name,
         buf != NULL && size != NULL && *size > 0 &&
         pt_is_bypass_enabled() &&
         !pt_sysctl_resolve_is_sys(ret_addr, &is_sys_caller)) {
-        if (name[4] == NET_RT_IFLIST || name[4] == NET_RT_IFLIST2
-#ifdef NET_RT_IFLISTL
-            || name[4] == NET_RT_IFLISTL
+        if (name[4] == NET_RT_IFLIST || name[4] == NET_RT_IFLIST2) {
+            pt_compact_rt_iflist_sysctl(buf, size);
+        } else if (name[4] == NET_RT_DUMP ||
+                   name[4] == NET_RT_FLAGS
+#ifdef NET_RT_FLAGS_PRIV
+                   || name[4] == NET_RT_FLAGS_PRIV
+#else
+                   || name[4] == 10
 #endif
         ) {
-            pt_compact_rt_iflist_sysctl(buf, size);
-        } else if (name[4] == NET_RT_DUMP) {
             pt_compact_rt_dump_sysctl(buf, size, NO);
         }
 #ifdef NET_RT_DUMP2
@@ -1631,6 +1862,39 @@ static void pt_set_sysver_version(NSMutableDictionary *dict, NSString *ver) {
     }
 }
 
+static void pt_sanitize_sysver_extra_fields(NSMutableDictionary *dict,
+                                            NSString *ver,
+                                            NSString *build) {
+    if (dict == nil) {
+        return;
+    }
+    if (dict[@"FullVersionString"] != nil && ver.length > 0) {
+        dict[@"FullVersionString"] = (build.length > 0)
+            ? [NSString stringWithFormat:@"Version %@ (Build %@)", ver, build]
+            : [NSString stringWithFormat:@"Version %@", ver];
+    }
+    if (dict[@"ShortVersionString"] != nil && ver.length > 0) {
+        dict[@"ShortVersionString"] = ver;
+    }
+    if (dict[@"ProductCopyright"] != nil) {
+        int copyright_year = 2025;
+        if (pt_is_compat13_7_active()) {
+            copyright_year = 2020;
+        } else {
+            int ver_major = (ver.length > 0) ? atoi(ver.UTF8String) : 0;
+            if (ver_major >= 26 && ver_major <= 99) {
+                copyright_year = 2000 + ver_major;
+            } else if (ver_major >= 14 && ver_major <= 25) {
+                copyright_year = 2007 + ver_major;
+            } else if (ver_major > 0 && ver_major <= 13) {
+                copyright_year = 2020;
+            }
+        }
+        dict[@"ProductCopyright"] = [NSString stringWithFormat:@"1983-%d Apple Inc.", copyright_year];
+    }
+    [dict removeObjectForKey:@"BuildID"];
+}
+
 __attribute__((visibility("hidden")))
 void pt_sanitize_system_version_dict(NSMutableDictionary *dict) {
     if (dict == nil) {
@@ -1639,13 +1903,15 @@ void pt_sanitize_system_version_dict(NSMutableDictionary *dict) {
     const char *ov_build = NULL;
     const char *ov_ver = pt_get_reported_ios_version_override(&ov_build);
     if (ov_ver != NULL && ov_build != NULL) {
-        pt_set_sysver_version(dict, [NSString stringWithUTF8String:ov_ver]);
+        NSString *verStr = [NSString stringWithUTF8String:ov_ver];
+        pt_set_sysver_version(dict, verStr);
         [dict removeObjectForKey:@"iOSSupportVersion"];
         NSString *buildStr = [NSString stringWithUTF8String:ov_build];
         if (buildStr != nil) {
             dict[@"ProductBuildVersion"] = buildStr;
         }
         dict[@"ProductName"] = @"iPhone OS";
+        pt_sanitize_sysver_extra_fields(dict, verStr, buildStr);
         return;
     }
     pt_ensure_host_kernel_info();
@@ -1712,22 +1978,50 @@ void pt_sanitize_system_version_dict(NSMutableDictionary *dict) {
         }
     }
     dict[@"ProductName"] = @"iPhone OS";
+    NSString *finalVer = [dict[@"ProductVersion"] isKindOfClass:[NSString class]] ? dict[@"ProductVersion"] : nil;
+    NSString *finalBuild = [dict[@"ProductBuildVersion"] isKindOfClass:[NSString class]] ? dict[@"ProductBuildVersion"] : nil;
+    pt_sanitize_sysver_extra_fields(dict, finalVer, finalBuild);
 }
 
 extern CFDictionaryRef _CFCopySystemVersionDictionary(void);
-static CFDictionaryRef pt_CFCopySystemVersionDictionary(void) {
-    CFDictionaryRef orig = _CFCopySystemVersionDictionary();
+extern CFTypeRef _CFCopySystemVersionDictionaryValue(CFStringRef key);
+extern CFDictionaryRef _CFCopySupplementalVersionDictionary(void);
+
+static CFDictionaryRef pt_sanitize_cf_version_dict_result(CFDictionaryRef orig, const void *caller) {
     if (orig == NULL) {
         return NULL;
     }
-    if (pt_is_bypass_enabled() &&
-        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+    if (pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(caller)) {
         NSMutableDictionary *dict = [(__bridge NSDictionary *)orig mutableCopy];
         CFRelease(orig);
         pt_sanitize_system_version_dict(dict);
         return (__bridge_retained CFDictionaryRef)[dict copy];
     }
     return orig;
+}
+
+static CFDictionaryRef pt_CFCopySystemVersionDictionary(void) {
+    return pt_sanitize_cf_version_dict_result(_CFCopySystemVersionDictionary(), __builtin_return_address(0));
+}
+
+static CFDictionaryRef pt_CFCopySupplementalVersionDictionary(void) {
+    return pt_sanitize_cf_version_dict_result(_CFCopySupplementalVersionDictionary(), __builtin_return_address(0));
+}
+
+static CFTypeRef pt_CFCopySystemVersionDictionaryValue(CFStringRef key) {
+    if (key != NULL &&
+        pt_is_bypass_enabled() &&
+        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+        CFDictionaryRef orig = _CFCopySystemVersionDictionary();
+        if (orig != NULL) {
+            NSMutableDictionary *dict = [(__bridge NSDictionary *)orig mutableCopy];
+            CFRelease(orig);
+            pt_sanitize_system_version_dict(dict);
+            id val = dict[(__bridge NSString *)key];
+            return (val != nil) ? (__bridge_retained CFTypeRef)val : NULL;
+        }
+    }
+    return _CFCopySystemVersionDictionaryValue(key);
 }
 
 static NSMutableDictionary *pt_maybe_sanitize_info_plist_dict(NSDictionary *dict) {
@@ -1780,4 +2074,6 @@ PT_INTERPOSE(pt_sysctlbyname, sysctlbyname)
 PT_INTERPOSE(pt_sysctlnametomib, sysctlnametomib)
 PT_INTERPOSE(pt_sysctl, sysctl)
 PT_INTERPOSE(pt_CFCopySystemVersionDictionary, _CFCopySystemVersionDictionary)
+PT_INTERPOSE(pt_CFCopySystemVersionDictionaryValue, _CFCopySystemVersionDictionaryValue)
+PT_INTERPOSE(pt_CFCopySupplementalVersionDictionary, _CFCopySupplementalVersionDictionary)
 PT_INTERPOSE(pt_CFPropertyListCreateWithData, CFPropertyListCreateWithData)

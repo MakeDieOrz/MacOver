@@ -215,20 +215,20 @@ final class DiscordIPCClient: Sendable {
 
     func disconnect() {
         var sourceToCancel: DispatchSourceRead?
-        ioLock.withLock {
-            let (activeFD, source) = lock.withLock { () -> (Int32, DispatchSourceRead?) in
-                let activeFD = fd
-                let source = readSource
-                fd = -1
-                readSource = nil
-                return (activeFD, source)
-            }
-            sourceToCancel = source
-
-            if activeFD >= 0 {
-                _ = Self.writeFrame(fd: activeFD, opcode: .close, payload: Data(), nonBlocking: true)
-                if source == nil {
-                    Darwin.close(activeFD)
+        let (earlyFD, earlySource) = lock.withLock { () -> (Int32, DispatchSourceRead?) in
+            let activeFD = fd
+            let source = readSource
+            fd = -1
+            readSource = nil
+            return (activeFD, source)
+        }
+        sourceToCancel = earlySource
+        if earlyFD >= 0 {
+            _ = Self.writeFrame(fd: earlyFD, opcode: .close, payload: Data(), nonBlocking: true)
+            _ = Darwin.shutdown(earlyFD, SHUT_RDWR)
+            ioLock.withLock {
+                if earlySource == nil {
+                    Darwin.close(earlyFD)
                 }
             }
         }
@@ -281,7 +281,7 @@ final class DiscordIPCClient: Sendable {
 
     private static func isUnixSocket(at path: String) -> Bool {
         var st = Darwin.stat()
-        guard stat(path, &st) == 0 else {
+        guard lstat(path, &st) == 0 else {
             return false
         }
         guard (st.st_mode & S_IFMT) == S_IFSOCK else {
@@ -355,6 +355,7 @@ final class DiscordIPCClient: Sendable {
         payload: Data,
         nonBlocking: Bool = false
     ) -> Bool {
+        guard payload.count <= 1_048_576 else { return false }
         var header = Data(capacity: 8 + payload.count)
         var opLE = opcode.rawValue.littleEndian
         var lenLE = UInt32(payload.count).littleEndian
@@ -451,7 +452,12 @@ final class DiscordIPC: Sendable {
     }
 
     private func setActiveRPC(_ ipc: DiscordIPCClient) {
-        rpcState.withLock { $0 = ipc }
+        let previous = rpcState.withLock { current -> DiscordIPCClient? in
+            let old = current
+            current = ipc
+            return old
+        }
+        previous?.disconnect()
         observerLock.withLock {
             guard termObserver == nil else { return }
             termObserver = NotificationCenter.default.addObserver(

@@ -27,11 +27,13 @@ extern __attribute__((visibility("hidden"))) void pt_enter_internal_scope(void);
 extern __attribute__((visibility("hidden"))) void pt_leave_internal_scope(void);
 extern __attribute__((visibility("hidden"))) BOOL pt_is_msg_forward_imp(IMP imp);
 extern __attribute__((visibility("hidden"))) BOOL pt_is_bypass_enabled(void);
+extern __attribute__((visibility("hidden"))) _Atomic BOOL s_pt_bypass_inited;
 extern __attribute__((visibility("hidden"))) BOOL pt_is_compat13_7_active(void);
 extern __attribute__((visibility("hidden"))) BOOL pt_is_effective_system_or_playtools_caller(const void *ret_addr);
 extern __attribute__((visibility("hidden"))) void pt_get_spoofed_screen_native_bounds(double *out_portrait_width, double *out_portrait_height, double *out_native_scale);
 extern __attribute__((visibility("hidden"))) double pt_get_device_native_scale(void);
 extern __attribute__((visibility("hidden"))) uint32_t pt_get_device_max_fps(void);
+extern __attribute__((visibility("hidden"))) NSInteger pt_effective_display_max_fps(void);
 extern __attribute__((visibility("hidden"))) const char *pt_get_device_model_cstr(void);
 extern __attribute__((visibility("hidden"))) void pt_register_swizzled_imp(const void *hook_imp, const void *orig_imp);
 extern __attribute__((visibility("hidden"))) void pt_register_swizzled_method_backup(Method orig_method, Method backup_method, IMP hook_imp, IMP orig_imp);
@@ -97,6 +99,11 @@ static id (*s_orig_screen_privDispCfg)(id, SEL) = NULL;
 static CGFloat (*s_orig_screen_potEDR)(id, SEL) = NULL;
 static CGFloat (*s_orig_screen_curEDR)(id, SEL) = NULL;
 static long long (*s_orig_device_orientation)(id, SEL) = NULL;
+static void (*s_orig_device_begin_orient_notif)(id, SEL) = NULL;
+static void (*s_orig_device_end_orient_notif)(id, SEL) = NULL;
+static BOOL (*s_orig_device_is_gen_orient_notif)(id, SEL) = NULL;
+static CGFloat (*s_orig_screen_brightness)(id, SEL) = NULL;
+static void (*s_orig_screen_setBrightness)(id, SEL, CGFloat) = NULL;
 static NSString *(*s_orig_nsstring_regex_replace)(id, SEL, NSString *, NSString *, NSRegularExpressionOptions, NSRange) = NULL;
 static void (*s_orig_requestRecordPermission)(id, SEL, void (^)(BOOL)) = NULL;
 static id (*s_orig_CMMotionManager_init)(__attribute__((ns_consumed)) id, SEL) NS_RETURNS_RETAINED = NULL;
@@ -106,6 +113,11 @@ static id (*s_orig_menuBuilder_initWithRootMenu)(__attribute__((ns_consumed)) id
 static BOOL s_screenNativeDefaultMode = NO;
 static BOOL s_screenNativeResizableOnly = NO;
 static BOOL s_screenBoundsHooked = NO;
+static BOOL s_screenBoundsAppOnlyHooked = NO;
+static os_unfair_lock s_screen_brightness_lock = OS_UNFAIR_LOCK_INIT;
+static CGFloat s_spoofed_screen_brightness = 0.65;
+static _Atomic int s_app_orientation_notif_count = 0;
+static _Atomic bool s_app_orientation_ended_explicitly = false;
 
 static UIScreen *pt_resolve_active_uiscreen(void) {
     if (![NSThread isMainThread]) {
@@ -181,12 +193,17 @@ static CGRect pt_resolve_effective_screen_bounds(id screenOrNil) {
     }
     if (s_orig_screen_bounds != NULL) {
         CGRect raw = (targetScreen != nil) ? s_orig_screen_bounds(targetScreen, @selector(bounds)) : CGRectZero;
-        return s_screenBoundsHooked ? [PlayScreen boundsResizable:raw] : raw;
+        return (s_screenBoundsHooked || s_screenBoundsAppOnlyHooked) ? [PlayScreen boundsResizable:raw] : raw;
     }
-    if (s_screenBoundsHooked) {
+    if (s_screenBoundsHooked || s_screenBoundsAppOnlyHooked) {
         return [PlayScreen boundsResizable:CGRectZero];
     }
     return CGRectZero;
+}
+
+__attribute__((visibility("hidden")))
+CGRect pt_get_effective_screen_bounds_for_spoofer(id screenOrNil) {
+    return pt_resolve_effective_screen_bounds(screenOrNil);
 }
 
 static BOOL pt_get_spoofed_portrait_pixel_size(id screenOrNil,
@@ -264,6 +281,24 @@ static BOOL pt_get_spoofed_portrait_pixel_size(id screenOrNil,
     return NO;
 }
 
+__attribute__((visibility("hidden")))
+BOOL pt_get_effective_screen_portrait_pixels(int32_t *out_w, int32_t *out_h) {
+    if (!atomic_load_explicit(&s_pt_bypass_inited, memory_order_acquire)) {
+        return NO;
+    }
+    double pxW = 0.0, pxH = 0.0;
+    if (!pt_get_spoofed_portrait_pixel_size(nil, &pxW, &pxH) || pxW <= 0.0 || pxH <= 0.0) {
+        return NO;
+    }
+    if (out_w != NULL) {
+        *out_w = (int32_t)llround(pxW);
+    }
+    if (out_h != NULL) {
+        *out_h = (int32_t)llround(pxH);
+    }
+    return YES;
+}
+
 static inline BOOL pt_try_get_spoofed_native_bounds_for_caller(id screenOrNil, const void *caller, CGRect *outBounds) {
     if (!pt_is_bypass_enabled() || pt_is_effective_system_or_playtools_caller(caller)) {
         return NO;
@@ -277,6 +312,10 @@ static inline BOOL pt_try_get_spoofed_native_bounds_for_caller(id screenOrNil, c
 }
 
 static NSInteger pt_spoofed_max_fps(void) {
+    NSInteger capHz = pt_effective_display_max_fps();
+    if (capHz > 0) {
+        return capHz;
+    }
     uint32_t profileFPS = pt_get_device_max_fps();
     if (profileFPS > 0U) {
         return (NSInteger)profileFPS;
@@ -403,6 +442,13 @@ static CGRect pt_hook_screen_bounds_resizable(id self, SEL _cmd) {
     }
     pt_record_telemetry_logical_bounds(res);
     return res;
+}
+
+static CGRect pt_hook_screen_bounds_app_only(id self, SEL _cmd) {
+    if (pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+        return pt_hook_screen_bounds_resizable(self, _cmd);
+    }
+    return s_orig_screen_bounds ? s_orig_screen_bounds(self, _cmd) : CGRectZero;
 }
 
 static CGRect pt_hook_screen_nativeBounds(id self, SEL _cmd) {
@@ -705,11 +751,123 @@ static long long pt_hook_device_orientation(id self, SEL _cmd) {
         }
         return UIDeviceOrientationLandscapeLeft;
     }
-    CGRect b = [PlayScreen boundsResizable:CGRectZero];
+    if ([NSThread isMainThread]) {
+        __block UIInterfaceOrientation ifaceOrient = UIInterfaceOrientationUnknown;
+        pt_enter_internal_scope();
+        @try {
+            UIApplication *app = [UIApplication sharedApplication];
+            UIWindowScene *targetScene = nil;
+            for (UIScene *scene in app.connectedScenes) {
+                if (![scene isKindOfClass:[UIWindowScene class]]) {
+                    continue;
+                }
+                UIWindowScene *ws = (UIWindowScene *)scene;
+                if (ws.activationState == UISceneActivationStateForegroundActive) {
+                    targetScene = ws;
+                    break;
+                }
+                if (targetScene == nil) {
+                    targetScene = ws;
+                }
+            }
+            if (targetScene != nil) {
+                ifaceOrient = targetScene.interfaceOrientation;
+            }
+        } @finally {
+            pt_leave_internal_scope();
+        }
+        switch (ifaceOrient) {
+            case UIInterfaceOrientationPortrait:
+                return UIDeviceOrientationPortrait;
+            case UIInterfaceOrientationPortraitUpsideDown:
+                return UIDeviceOrientationPortraitUpsideDown;
+            case UIInterfaceOrientationLandscapeLeft:
+                return UIDeviceOrientationLandscapeRight;
+            case UIInterfaceOrientationLandscapeRight:
+                return UIDeviceOrientationLandscapeLeft;
+            default:
+                break;
+        }
+    }
+    CGRect b = pt_resolve_effective_screen_bounds(nil);
     if (b.size.height > b.size.width && b.size.width > 0) {
         return UIDeviceOrientationPortrait;
     }
     return UIDeviceOrientationLandscapeLeft;
+}
+
+static void pt_hook_device_begin_orient_notif(id self, SEL _cmd) {
+    if (pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+        atomic_fetch_add_explicit(&s_app_orientation_notif_count, 1, memory_order_acq_rel);
+        atomic_store_explicit(&s_app_orientation_ended_explicitly, false, memory_order_release);
+        return;
+    }
+    if (s_orig_device_begin_orient_notif != NULL) {
+        s_orig_device_begin_orient_notif(self, _cmd);
+    }
+}
+
+static void pt_hook_device_end_orient_notif(id self, SEL _cmd) {
+    if (pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+        int cur = atomic_load_explicit(&s_app_orientation_notif_count, memory_order_acquire);
+        while (cur > 0) {
+            if (atomic_compare_exchange_weak_explicit(&s_app_orientation_notif_count, &cur, cur - 1,
+                                                      memory_order_acq_rel, memory_order_acquire)) {
+                if (cur == 1) {
+                    atomic_store_explicit(&s_app_orientation_ended_explicitly, true, memory_order_release);
+                }
+                break;
+            }
+        }
+        return;
+    }
+    if (s_orig_device_end_orient_notif != NULL) {
+        s_orig_device_end_orient_notif(self, _cmd);
+    }
+}
+
+static BOOL pt_hook_device_is_gen_orient_notif(id self, SEL _cmd) {
+    if (pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+        return (!atomic_load_explicit(&s_app_orientation_ended_explicitly, memory_order_acquire) ||
+                atomic_load_explicit(&s_app_orientation_notif_count, memory_order_acquire) > 0);
+    }
+    return s_orig_device_is_gen_orient_notif ? s_orig_device_is_gen_orient_notif(self, _cmd) : NO;
+}
+
+static CGFloat pt_hook_screen_brightness(id self, SEL _cmd) {
+    if (pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+        os_unfair_lock_lock(&s_screen_brightness_lock);
+        CGFloat val = s_spoofed_screen_brightness;
+        os_unfair_lock_unlock(&s_screen_brightness_lock);
+        return val;
+    }
+    return s_orig_screen_brightness ? s_orig_screen_brightness(self, _cmd) : 0.65;
+}
+
+static void pt_hook_screen_setBrightness(id self, SEL _cmd, CGFloat brightness) {
+    if (pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+        if (!isnan(brightness)) {
+            CGFloat clamped = MAX(0.0, MIN(1.0, brightness));
+            os_unfair_lock_lock(&s_screen_brightness_lock);
+            CGFloat prev = s_spoofed_screen_brightness;
+            s_spoofed_screen_brightness = clamped;
+            os_unfair_lock_unlock(&s_screen_brightness_lock);
+            if (fabs(clamped - prev) > 0.001) {
+                __weak id weakScreen = self;
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    id scr = weakScreen;
+                    if (scr != nil) {
+                        [[NSNotificationCenter defaultCenter] postNotificationName:UIScreenBrightnessDidChangeNotification
+                                                                            object:scr];
+                    }
+                });
+            }
+        }
+        return;
+    }
+    if (s_orig_screen_setBrightness != NULL) {
+        s_orig_screen_setBrightness(self, _cmd, brightness);
+    }
 }
 
 static BOOL pt_hook_requiresFullScreen(id self, SEL _cmd) {
@@ -756,29 +914,6 @@ static id pt_hook_CMMotionManager_init(__attribute__((ns_consumed)) id self, SEL
     return motionManager;
 }
 
-static GCMouse *(*s_orig_GCMouse_current)(id, SEL) = NULL;
-static NSArray *(*s_orig_GCMouse_mice)(id, SEL) = NULL;
-
-static GCMouse *pt_hook_GCMouse_current(id self, SEL _cmd) {
-    if (([PTSafeMode isActive] ||
-         ![[PlaySettings shared] disableBuiltinMouse] ||
-         pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) &&
-        s_orig_GCMouse_current != NULL) {
-        return s_orig_GCMouse_current(self, _cmd);
-    }
-    return nil;
-}
-
-static NSArray *pt_hook_GCMouse_mice(id self, SEL _cmd) {
-    if (([PTSafeMode isActive] ||
-         ![[PlaySettings shared] disableBuiltinMouse] ||
-         pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) &&
-        s_orig_GCMouse_mice != NULL) {
-        return s_orig_GCMouse_mice(self, _cmd);
-    }
-    return @[];
-}
-
 static void pt_hook_Unity_KeyboardDelegate_Initialize(id self, SEL _cmd) {
     @try {
         if (s_orig_Unity_KeyboardDelegate_Initialize != NULL) {
@@ -805,6 +940,9 @@ static void pt_install_bypass_screen_hooks(BOOL hookBounds) {
         if (hookBounds) {
             s_screenBoundsHooked = YES;
             pt_replace_instance_imp(screenCls, @selector(bounds), (IMP)pt_hook_screen_bounds_resizable, (IMP *)&s_orig_screen_bounds);
+        } else if (pt_is_bypass_enabled()) {
+            s_screenBoundsAppOnlyHooked = YES;
+            pt_replace_instance_imp(screenCls, @selector(bounds), (IMP)pt_hook_screen_bounds_app_only, (IMP *)&s_orig_screen_bounds);
         } else if (s_orig_screen_bounds == NULL) {
             Method m = class_getInstanceMethod(screenCls, @selector(bounds));
             if (m != NULL) {
@@ -861,6 +999,18 @@ static void pt_install_bypass_screen_hooks(BOOL hookBounds) {
         Class devCls = objc_getClass("UIDevice");
         if (devCls != Nil) {
             pt_replace_instance_imp(devCls, @selector(orientation), (IMP)pt_hook_device_orientation, (IMP *)&s_orig_device_orientation);
+            pt_replace_instance_imp(devCls, @selector(beginGeneratingDeviceOrientationNotifications),
+                                    (IMP)pt_hook_device_begin_orient_notif, (IMP *)&s_orig_device_begin_orient_notif);
+            pt_replace_instance_imp(devCls, @selector(endGeneratingDeviceOrientationNotifications),
+                                    (IMP)pt_hook_device_end_orient_notif, (IMP *)&s_orig_device_end_orient_notif);
+            pt_replace_instance_imp(devCls, @selector(isGeneratingDeviceOrientationNotifications),
+                                    (IMP)pt_hook_device_is_gen_orient_notif, (IMP *)&s_orig_device_is_gen_orient_notif);
+        }
+        if (screenCls != Nil) {
+            pt_replace_instance_imp(screenCls, @selector(brightness),
+                                    (IMP)pt_hook_screen_brightness, (IMP *)&s_orig_screen_brightness);
+            pt_replace_instance_imp(screenCls, @selector(setBrightness:),
+                                    (IMP)pt_hook_screen_setBrightness, (IMP *)&s_orig_screen_setBrightness);
         }
     }
 }
@@ -937,7 +1087,6 @@ static void pt_install_scene_frame_hooks(Class frameTargetCls, Class sceneCls, C
         s_screenNativeDefaultMode = inverse;
         pt_install_scene_frame_hooks(frameTargetCls, sceneCls, fbsModeCls, inverse);
         pt_install_bypass_screen_hooks(YES);
-        pt_replace_instance_imp(objc_getClass("UIDevice"), @selector(orientation), (IMP)pt_hook_device_orientation, (IMP *)&s_orig_device_orientation);
     } else if ([[PlaySettings shared] windowFixMethod] == 1) {
         if (pt_is_bypass_enabled()) {
             s_screenNativeResizableOnly = YES;
@@ -949,7 +1098,6 @@ static void pt_install_scene_frame_hooks(Class frameTargetCls, Class sceneCls, C
             pt_install_scene_frame_hooks(frameTargetCls, sceneCls, fbsModeCls, YES);
         }
         pt_install_bypass_screen_hooks(YES);
-        pt_replace_instance_imp(objc_getClass("UIDevice"), @selector(orientation), (IMP)pt_hook_device_orientation, (IMP *)&s_orig_device_orientation);
     }
 
     if (s_screenNativeDefaultMode) {
@@ -983,11 +1131,6 @@ static void pt_install_scene_frame_hooks(Class frameTargetCls, Class sceneCls, C
 
     if ([[PlaySettings shared] limitMotionUpdateFrequency]) {
         pt_replace_instance_imp(objc_getClass("CMMotionManager"), @selector(init), (IMP)pt_hook_CMMotionManager_init, (IMP *)&s_orig_CMMotionManager_init);
-    }
-
-    if ([[PlaySettings shared] disableBuiltinMouse] && !safeModeActive && ![PTSafeMode isActive]) {
-        pt_replace_class_imp(objc_getClass("GCMouse"), @selector(current), (IMP)pt_hook_GCMouse_current, (IMP *)&s_orig_GCMouse_current);
-        pt_replace_class_imp(objc_getClass("GCMouse"), @selector(mice), (IMP)pt_hook_GCMouse_mice, (IMP *)&s_orig_GCMouse_mice);
     }
 
     if ([[PlaySettings shared] ignoreUnityKeyboardInitializationError]) {

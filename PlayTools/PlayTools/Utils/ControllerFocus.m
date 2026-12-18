@@ -7,6 +7,7 @@
 
 #import <Foundation/Foundation.h>
 #import <GameController/GCController.h>
+#import <PlayTools/PlayTools-Swift.h>
 #import "PTSystemSpooferInternal.h"
 
 __attribute__((visibility("hidden")))
@@ -16,7 +17,8 @@ __attribute__((visibility("hidden")))
 @implementation BackgroundControllerLoader
 + (void)load {
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (pt_is_compat13_7_active()) {
+        [PTSafeMode.shared ensureEvaluatedForCurrentProcess];
+        if ([PTSafeMode isActive] || pt_is_compat13_7_active() || ![[PlaySettings shared] keymapping]) {
             return;
         }
         if ([GCController respondsToSelector:@selector(setShouldMonitorBackgroundEvents:)]) {

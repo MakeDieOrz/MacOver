@@ -137,13 +137,13 @@ typedef struct {
     int64_t schema_version;
 } pt_svc_manifest_t;
 
-#define PT_SVC_SNAPSHOT_RING_CAP 16U
+#import "PTSystemSpooferInternal.h"
 
 typedef struct {
-    uintptr_t *pcs;
     size_t count;
     uintptr_t min_pc;
     uintptr_t max_pc;
+    uintptr_t pcs[];
 } pt_svc_pc_snapshot_t;
 
 static _Atomic bool s_svc_interceptor_active = false;
@@ -155,8 +155,6 @@ static os_unfair_lock s_svc_sites_lock = OS_UNFAIR_LOCK_INIT;
 static uintptr_t *s_registered_pcs = NULL;
 static size_t s_registered_pc_count = 0;
 static size_t s_registered_pc_cap = 0;
-static pt_svc_pc_snapshot_t s_svc_snapshots[PT_SVC_SNAPSHOT_RING_CAP] = {{0}};
-static uint32_t s_svc_snapshot_next_slot = 0;
 static _Atomic(const pt_svc_pc_snapshot_t *) s_svc_active_snapshot = NULL;
 
 static _Atomic mach_port_t s_svc_exc_port = MACH_PORT_NULL;
@@ -238,7 +236,13 @@ static pt_svc_saved_exc_handler_t pt_svc_copy_retained_bp(BOOL is_thread, mach_p
     if (is_thread && !MACH_PORT_VALID(target)) {
         return out;
     }
-    os_unfair_lock_lock(&s_svc_exc_snapshot_lock);
+    if (pt_other_threads_may_be_suspended()) {
+        if (!os_unfair_lock_trylock(&s_svc_exc_snapshot_lock)) {
+            return out;
+        }
+    } else {
+        os_unfair_lock_lock(&s_svc_exc_snapshot_lock);
+    }
     const pt_svc_saved_exc_handler_t *src = NULL;
     if (!is_thread) {
         src = &s_saved_task_bp_handler;
@@ -275,7 +279,14 @@ static void pt_svc_update_thread_bp(thread_act_t thread,
         pt_svc_release_send_right(retained_new_port);
         return;
     }
-    os_unfair_lock_lock(&s_svc_exc_snapshot_lock);
+    if (pt_other_threads_may_be_suspended()) {
+        if (!os_unfair_lock_trylock(&s_svc_exc_snapshot_lock)) {
+            pt_svc_release_send_right(retained_new_port);
+            return;
+        }
+    } else {
+        os_unfair_lock_lock(&s_svc_exc_snapshot_lock);
+    }
     pt_svc_thread_exc_entry_t *match = NULL;
     pt_svc_thread_exc_entry_t *free_slot = NULL;
     pt_svc_thread_exc_entry_t *oldest_slot = &s_saved_thread_bp_handlers[0];
@@ -350,7 +361,14 @@ static void pt_svc_update_saved_bp(BOOL is_thread,
         pt_svc_update_thread_bp(target, mask, retained_new_port, behavior, flavor, out_prev);
         return;
     }
-    os_unfair_lock_lock(&s_svc_exc_snapshot_lock);
+    if (pt_other_threads_may_be_suspended()) {
+        if (!os_unfair_lock_trylock(&s_svc_exc_snapshot_lock)) {
+            pt_svc_release_send_right(retained_new_port);
+            return;
+        }
+    } else {
+        os_unfair_lock_lock(&s_svc_exc_snapshot_lock);
+    }
     pt_svc_swap_saved_slot_locked(&s_saved_task_bp_handler, mask, retained_new_port, behavior, flavor, out_prev);
     os_unfair_lock_unlock(&s_svc_exc_snapshot_lock);
 }
@@ -1183,6 +1201,12 @@ static const pt_svc_manifest_file_t *pt_svc_match_manifest_file_for_image_path(c
     return NULL;
 }
 
+static int pt_svc_cmp_uintptr(const void *a, const void *b) {
+    uintptr_t va = *(const uintptr_t *)a;
+    uintptr_t vb = *(const uintptr_t *)b;
+    return (va > vb) - (va < vb);
+}
+
 static void pt_svc_on_dyld_image_added(const struct mach_header *mh, intptr_t vmaddr_slide) {
     (void)vmaddr_slide;
     if (mh == NULL || mh->magic != MH_MAGIC_64) {
@@ -1190,7 +1214,7 @@ static void pt_svc_on_dyld_image_added(const struct mach_header *mh, intptr_t vm
     }
     const char *img_name = dyld_image_path_containing_address(mh);
     const pt_svc_manifest_file_t *mfile = pt_svc_match_manifest_file_for_image_path(img_name);
-    if (mfile == NULL) {
+    if (mfile == NULL || mfile->vm_offset_count == 0) {
         return;
     }
     uint64_t text_vmsize = pt_svc_get_text_segment_vmsize(mh);
@@ -1199,8 +1223,11 @@ static void pt_svc_on_dyld_image_added(const struct mach_header *mh, intptr_t vm
     }
 
     uintptr_t mh_base = (uintptr_t)mh;
-    BOOL added = NO;
-    os_unfair_lock_lock(&s_svc_sites_lock);
+    uintptr_t *batch = (uintptr_t *)malloc(mfile->vm_offset_count * sizeof(uintptr_t));
+    size_t batch_cnt = 0;
+    if (batch == NULL) {
+        return;
+    }
     for (size_t i = 0; i < mfile->vm_offset_count; i++) {
         uint64_t off = mfile->vm_offsets[i];
         if (off < sizeof(struct mach_header_64) || off > text_vmsize - 4ULL || (off & 3ULL) != 0ULL) {
@@ -1210,29 +1237,65 @@ static void pt_svc_on_dyld_image_added(const struct mach_header *mh, intptr_t vm
         uint32_t word = 0;
         memcpy(&word, (const void *)pc, sizeof(word));
         if (word == PT_ARM64_BRK_SVC_INSN) {
-            pt_svc_insert_pc_locked(pc);
+            batch[batch_cnt++] = pc;
+        }
+    }
+    if (batch_cnt == 0) {
+        free(batch);
+        return;
+    }
+
+    os_unfair_lock_lock(&s_svc_sites_lock);
+    size_t avail = (PT_SVC_MAX_MANIFEST_SITES > s_registered_pc_count)
+        ? (PT_SVC_MAX_MANIFEST_SITES - s_registered_pc_count)
+        : 0U;
+    size_t to_add = (batch_cnt < avail) ? batch_cnt : avail;
+    BOOL added = NO;
+    if (to_add > 0U) {
+        size_t needed = s_registered_pc_count + to_add;
+        if (needed > s_registered_pc_cap) {
+            size_t next_cap = (s_registered_pc_cap == 0U) ? 64U : s_registered_pc_cap;
+            while (next_cap < needed && next_cap < PT_SVC_MAX_MANIFEST_SITES) {
+                next_cap *= 2U;
+            }
+            if (next_cap > PT_SVC_MAX_MANIFEST_SITES) {
+                next_cap = PT_SVC_MAX_MANIFEST_SITES;
+            }
+            uintptr_t *next = (uintptr_t *)realloc(s_registered_pcs, next_cap * sizeof(uintptr_t));
+            if (next != NULL) {
+                s_registered_pcs = next;
+                s_registered_pc_cap = next_cap;
+            }
+        }
+        if (s_registered_pc_count + to_add <= s_registered_pc_cap) {
+            memcpy(&s_registered_pcs[s_registered_pc_count], batch, to_add * sizeof(uintptr_t));
+            s_registered_pc_count += to_add;
+            qsort(s_registered_pcs, s_registered_pc_count, sizeof(uintptr_t), pt_svc_cmp_uintptr);
+            size_t write_idx = 0U;
+            for (size_t i = 0U; i < s_registered_pc_count; i++) {
+                if (write_idx == 0U || s_registered_pcs[i] != s_registered_pcs[write_idx - 1U]) {
+                    s_registered_pcs[write_idx++] = s_registered_pcs[i];
+                }
+            }
+            s_registered_pc_count = write_idx;
             added = YES;
         }
     }
-    if (added) {
-        if (s_registered_pc_count > 0) {
-            size_t snap_bytes = s_registered_pc_count * sizeof(uintptr_t);
-            uintptr_t *snap_buf = (uintptr_t *)malloc(snap_bytes);
-            if (snap_buf != NULL) {
-                memcpy(snap_buf, s_registered_pcs, snap_bytes);
-                uint32_t slot = s_svc_snapshot_next_slot % PT_SVC_SNAPSHOT_RING_CAP;
-                s_svc_snapshot_next_slot++;
-                s_svc_snapshots[slot].pcs = snap_buf;
-                s_svc_snapshots[slot].count = s_registered_pc_count;
-                s_svc_snapshots[slot].min_pc = s_registered_pcs[0];
-                s_svc_snapshots[slot].max_pc = s_registered_pcs[s_registered_pc_count - 1U];
-                atomic_store_explicit(&s_svc_active_snapshot, &s_svc_snapshots[slot], memory_order_release);
-            }
+    if (added && s_registered_pc_count > 0) {
+        size_t alloc_bytes = sizeof(pt_svc_pc_snapshot_t) + s_registered_pc_count * sizeof(uintptr_t);
+        pt_svc_pc_snapshot_t *snap = (pt_svc_pc_snapshot_t *)malloc(alloc_bytes);
+        if (snap != NULL) {
+            snap->count = s_registered_pc_count;
+            snap->min_pc = s_registered_pcs[0];
+            snap->max_pc = s_registered_pcs[s_registered_pc_count - 1U];
+            memcpy(snap->pcs, s_registered_pcs, s_registered_pc_count * sizeof(uintptr_t));
+            atomic_store_explicit(&s_svc_active_snapshot, snap, memory_order_release);
         }
         atomic_store_explicit(&s_svc_has_registered_sites, true, memory_order_release);
         pt_telemetry_set_svc_sites_patched((uint32_t)s_registered_pc_count);
     }
     os_unfair_lock_unlock(&s_svc_sites_lock);
+    free(batch);
 }
 
 static inline const pt_svc_pc_snapshot_t *pt_svc_load_active_snapshot(void) {
@@ -1240,7 +1303,7 @@ static inline const pt_svc_pc_snapshot_t *pt_svc_load_active_snapshot(void) {
         return NULL;
     }
     const pt_svc_pc_snapshot_t *snap = atomic_load_explicit(&s_svc_active_snapshot, memory_order_acquire);
-    if (snap == NULL || snap->pcs == NULL || snap->count == 0) {
+    if (snap == NULL || snap->count == 0) {
         return NULL;
     }
     return snap;
@@ -1464,8 +1527,14 @@ static void pt_svc_decode_mach_msg2(const uint64_t in_x[8], pt_svc_mach_msg2_dec
     out->local_port = (mach_port_t)(in_x[3] >> 32);
     out->parsed_id = (int)(in_x[4] >> 32);
     if (out->sending && hdr != NULL) {
+        if (out->bits == 0) {
+            out->bits = hdr->msgh_bits;
+        }
         if (out->send_size == 0) {
             out->send_size = hdr->msgh_size;
+        }
+        if (out->remote_port == MACH_PORT_NULL) {
+            out->remote_port = hdr->msgh_remote_port;
         }
         if (out->parsed_id == 0) {
             out->parsed_id = hdr->msgh_id;
@@ -2059,6 +2128,7 @@ static BOOL pt_svc_handle_exception_msg(const pt_mach_exc_req_t *req, pt_mach_ex
             int32_t mig_req_flavor = 0;
             bool mig_target_is_self = false;
             mach_port_t mig_reply_port = MACH_PORT_NULL;
+            void *mig_send_buf = NULL;
             void *mig_rcv_buf = NULL;
             size_t mig_rcv_cap = 0;
             mach_port_t mig_rcv_name = MACH_PORT_NULL;
@@ -2072,6 +2142,7 @@ static BOOL pt_svc_handle_exception_msg(const pt_mach_exc_req_t *req, pt_mach_ex
                     mig_rcv_name = (mach_port_t)in_x[4];
                     mig_sending = (option & MACH_SEND_MSG) != 0;
                     mig_receiving = (option & MACH_RCV_MSG) != 0;
+                    mig_send_buf = hdr;
                     mig_rcv_buf = hdr;
                     mig_rcv_cap = (size_t)rcv_size;
                     if (x16 == -32 && in_x[7] != 0 && pt_is_valid_user_pointer((const void *)(uintptr_t)in_x[7])) {
@@ -2097,6 +2168,7 @@ static BOOL pt_svc_handle_exception_msg(const pt_mach_exc_req_t *req, pt_mach_ex
                     pt_svc_decode_mach_msg2(in_x, &d);
                     mig_sending = d.sending;
                     mig_receiving = d.receiving;
+                    mig_send_buf = d.send_buf;
                     mig_rcv_buf = d.rcv_buf;
                     mig_rcv_cap = d.rcv_cap;
                     mig_rcv_name = d.rcv_name;
@@ -2135,18 +2207,19 @@ static BOOL pt_svc_handle_exception_msg(const pt_mach_exc_req_t *req, pt_mach_ex
             PT_TS_X(state)[0] = out_x[0];
             PT_TS_X(state)[1] = out_x[1];
             if (mig_sending || mig_receiving) {
-                pt_mig_finish_trap_reply(mig_rcv_buf,
-                                         mig_rcv_cap,
-                                         mig_rcv_name,
-                                         mig_sending,
-                                         mig_receiving,
-                                         mig_had_req,
-                                         mig_req_id,
-                                         mig_req_flavor,
-                                         mig_target_is_self,
-                                         mig_reply_port,
-                                         (kern_return_t)(int32_t)out_x[0],
-                                         (const void *)pc);
+                pt_mig_finish_trap_reply_ex(mig_send_buf,
+                                            mig_rcv_buf,
+                                            mig_rcv_cap,
+                                            mig_rcv_name,
+                                            mig_sending,
+                                            mig_receiving,
+                                            mig_had_req,
+                                            mig_req_id,
+                                            mig_req_flavor,
+                                            mig_target_is_self,
+                                            mig_reply_port,
+                                            (kern_return_t)(int32_t)out_x[0],
+                                            (const void *)pc);
             }
         }
     } else {
@@ -2174,6 +2247,44 @@ static BOOL pt_svc_handle_exception_msg(const pt_mach_exc_req_t *req, pt_mach_ex
             }
             pt_svc_redirect_state_to_trampoline(&state, pc + 4U);
             redirected_to_trampoline = YES;
+        } else if (sys_num == 348 || sys_num == 349) {
+            BOOL allow_thread_chdir = YES;
+            int deny_err = 0;
+            if (sys_num == 348) {
+                char vbuf[PATH_MAX];
+                const char *orig_path = (const char *)args[0];
+                const char *resolved_path = orig_path;
+                pt_fs_path_disposition_t disp = pt_prepare_fs_path_ro(orig_path, (const void *)pc, vbuf, sizeof(vbuf), &resolved_path);
+                if (disp == PT_FS_PATH_HIDDEN || disp == PT_FS_PATH_VIRTUAL_ANCESTOR) {
+                    allow_thread_chdir = NO;
+                    deny_err = (disp == PT_FS_PATH_HIDDEN) ? ENOENT : EPERM;
+                } else if (resolved_path != orig_path) {
+                    allow_thread_chdir = NO;
+                    deny_err = EACCES;
+                }
+            } else {
+                int fd = (int)args[0];
+                if (fd >= 0 && !is_sys && (pt_is_hidden_fd(fd) || pt_fd_is_sensitive(fd, (const void *)pc))) {
+                    allow_thread_chdir = NO;
+                    deny_err = EBADF;
+                }
+            }
+            if (!allow_thread_chdir) {
+                if (!is_sys) {
+                    pt_shield_hit(PT_SHIELD_SVC_EXC_FALLBACK);
+                    pt_shield_hit(PT_SHIELD_SVC_TRAMPOLINE);
+                    pt_telemetry_record_svc_sysno((uint16_t)sys_num, true);
+                }
+                PT_TS_X(state)[0] = (uint64_t)(unsigned int)deny_err;
+                PT_TS_CPSR(state) |= PT_ARM64_CPSR_C;
+            } else {
+                if (!is_sys) {
+                    pt_shield_hit(PT_SHIELD_SVC_EXC_FALLBACK);
+                    pt_telemetry_record_svc_sysno((uint16_t)sys_num, false);
+                }
+                pt_svc_redirect_state_to_trampoline(&state, pc + 4U);
+                redirected_to_trampoline = YES;
+            }
         } else {
             BOOL handled = NO;
             errno = 0;
@@ -2321,7 +2432,7 @@ static void *pt_svc_exc_server_thread(void *arg) {
     for (;;) {
         memset(&req.Head, 0, sizeof(req.Head));
         mach_msg_return_t mr = mach_msg(&req.Head,
-                                        MACH_RCV_MSG | MACH_RCV_LARGE,
+                                        MACH_RCV_MSG,
                                         0,
                                         (mach_msg_size_t)sizeof(req),
                                         atomic_load_explicit(&s_svc_exc_port, memory_order_acquire),
@@ -2658,19 +2769,55 @@ static kern_return_t pt_thread_get_exception_ports(thread_act_t thread,
 }
 
 __attribute__((visibility("hidden")))
+BOOL pt_svc_commit_bp_handler_from_mig(BOOL is_thread,
+                                       mach_port_t target_port,
+                                       exception_mask_t orig_mask,
+                                       mach_port_t new_port,
+                                       exception_behavior_t behavior,
+                                       thread_state_flavor_t flavor,
+                                       BOOL return_prev,
+                                       mach_port_t *out_prev_port,
+                                       exception_mask_t *out_prev_mask,
+                                       exception_behavior_t *out_prev_beh,
+                                       thread_state_flavor_t *out_prev_flavor) {
+    if (out_prev_port != NULL) *out_prev_port = MACH_PORT_NULL;
+    if (out_prev_mask != NULL) *out_prev_mask = 0;
+    if (out_prev_beh != NULL) *out_prev_beh = 0;
+    if (out_prev_flavor != NULL) *out_prev_flavor = 0;
+    if (!atomic_load_explicit(&s_svc_interceptor_active, memory_order_acquire) ||
+        (orig_mask & (exception_mask_t)EXC_MASK_BREAKPOINT) == 0) {
+        return NO;
+    }
+    mach_port_t retained_new = pt_svc_retain_send_right(new_port);
+    pt_svc_saved_exc_handler_t prev_bp = {0};
+    pt_svc_update_saved_bp(is_thread,
+                           target_port,
+                           orig_mask,
+                           retained_new,
+                           behavior,
+                           flavor,
+                           return_prev ? &prev_bp : NULL);
+    if (return_prev && prev_bp.valid && MACH_PORT_VALID(prev_bp.port)) {
+        if (out_prev_port != NULL) {
+            *out_prev_port = prev_bp.port;
+        } else {
+            pt_svc_release_send_right(prev_bp.port);
+        }
+        if (out_prev_mask != NULL) *out_prev_mask = prev_bp.mask;
+        if (out_prev_beh != NULL) *out_prev_beh = prev_bp.behavior;
+        if (out_prev_flavor != NULL) *out_prev_flavor = prev_bp.flavor;
+    }
+    return YES;
+}
+
+__attribute__((visibility("hidden")))
 BOOL pt_svc_record_bp_handler_from_mig(BOOL is_thread,
                                        mach_port_t target_port,
                                        exception_mask_t orig_mask,
                                        mach_port_t new_port,
                                        exception_behavior_t behavior,
                                        thread_state_flavor_t flavor) {
-    if (!atomic_load_explicit(&s_svc_interceptor_active, memory_order_acquire) ||
-        (orig_mask & (exception_mask_t)EXC_MASK_BREAKPOINT) == 0) {
-        return NO;
-    }
-    mach_port_t retained_new = pt_svc_retain_send_right(new_port);
-    pt_svc_update_saved_bp(is_thread, target_port, orig_mask, retained_new, behavior, flavor, NULL);
-    return YES;
+    return pt_svc_commit_bp_handler_from_mig(is_thread, target_port, orig_mask, new_port, behavior, flavor, NO, NULL, NULL, NULL, NULL);
 }
 
 typedef struct {
@@ -2912,11 +3059,13 @@ PT_INTERPOSE_WEAK_NAMED(pt_thread_get_exception_ports_info, pt_orig_thread_get_e
 PT_INTERPOSE_NAMED(pt_thread_get_state, pt_orig_thread_get_state, "thread_get_state")
 
 __attribute__((visibility("hidden")))
-BOOL pt_svc_get_redaction_info(mach_port_t *out_svc_port,
-                               mach_port_t *out_saved_port,
-                               exception_mask_t *out_saved_mask,
-                               exception_behavior_t *out_saved_beh,
-                               thread_state_flavor_t *out_saved_flavor) {
+BOOL pt_svc_get_redaction_info_for_target(BOOL is_thread,
+                                          mach_port_t target_port,
+                                          mach_port_t *out_svc_port,
+                                          mach_port_t *out_saved_port,
+                                          exception_mask_t *out_saved_mask,
+                                          exception_behavior_t *out_saved_beh,
+                                          thread_state_flavor_t *out_saved_flavor) {
     if (out_svc_port != NULL) {
         *out_svc_port = MACH_PORT_NULL;
     }
@@ -2942,7 +3091,7 @@ BOOL pt_svc_get_redaction_info(mach_port_t *out_svc_port,
     if (out_svc_port != NULL) {
         *out_svc_port = svc_port;
     }
-    pt_svc_saved_exc_handler_t saved = pt_svc_copy_retained_bp(NO, MACH_PORT_NULL);
+    pt_svc_saved_exc_handler_t saved = pt_svc_copy_retained_bp(is_thread, target_port);
     if (saved.valid && MACH_PORT_VALID(saved.port) && saved.port != svc_port) {
         if (out_saved_port != NULL) {
             *out_saved_port = saved.port;
@@ -2962,6 +3111,15 @@ BOOL pt_svc_get_redaction_info(mach_port_t *out_svc_port,
         pt_svc_release_send_right(saved.port);
     }
     return YES;
+}
+
+__attribute__((visibility("hidden")))
+BOOL pt_svc_get_redaction_info(mach_port_t *out_svc_port,
+                               mach_port_t *out_saved_port,
+                               exception_mask_t *out_saved_mask,
+                               exception_behavior_t *out_saved_beh,
+                               thread_state_flavor_t *out_saved_flavor) {
+    return pt_svc_get_redaction_info_for_target(NO, MACH_PORT_NULL, out_svc_port, out_saved_port, out_saved_mask, out_saved_beh, out_saved_flavor);
 }
 
 // MARK: - Initialization

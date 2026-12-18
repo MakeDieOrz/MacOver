@@ -656,7 +656,29 @@ static void *pt_dlopen_common(const char *path,
         handle = dlopen(path, mode);
     }
     if (handle != NULL) {
+        if (orig_path != NULL &&
+            pt_is_bypass_enabled() &&
+            !pt_is_effective_system_or_playtools_caller(caller)) {
+            const struct mach_header *loaded_mh = pt_dyld_get_raw_dlopen_image_header(handle);
+            const char *loaded_img = (loaded_mh != NULL) ? pt_dyld_lookup_image_name_for_mh(loaded_mh) : NULL;
+            const char *sanitized_img = (loaded_img != NULL) ? pt_sanitize_image_path_for_app(loaded_img) : NULL;
+            if ((loaded_mh != NULL && pt_is_hidden_dyld_image_header(loaded_mh)) ||
+                (sanitized_img != NULL && pt_should_block_dlopen_path(sanitized_img, caller))) {
+                if (kind != 2) {
+                    pt_shield_hit(PT_SHIELD_DLOPEN_DLSYM_FILTERED);
+                }
+                PT_DEBUG_TRACE("dyld", "blocked post-dlopen path=%s", loaded_img != NULL ? loaded_img : "<null>");
+                dlclose(handle);
+                pt_dyld_bump_generation();
+                pt_set_blocked_dlopen_error((kind == 2) ? "dlopen_audited" : "dlopen",
+                                            loaded_img != NULL ? loaded_img : path, YES, mode);
+                return NULL;
+            }
+        }
         pt_record_explicit_framework_handle(handle, orig_path, path, caller);
+        if (pt_is_bypass_enabled()) {
+            pt_dyld_sanitize_dlopen_handle_header_if_needed(handle);
+        }
         if (orig_path != NULL) {
             ps_notify_dynamic_image_loaded();
         }
@@ -818,14 +840,6 @@ typedef struct {
 
 extern pt_swift_type_name_pair_t swift_getTypeName(const void *type, bool qualified)
     __attribute__((weak_import));
-
-extern const void *swift_getTypeByMangledName(size_t metadataState,
-                                              const char *typeNameStart,
-                                              size_t typeNameLength,
-                                              const void * const *origGenericArgs,
-                                              void *substGenericParam,
-                                              void *substWitnessTable)
-    __attribute__((swiftcall)) __attribute__((weak_import));
 
 extern const void *swift_conformsToProtocol(const void *type, const void *protocol)
     __attribute__((weak_import));
@@ -1165,11 +1179,6 @@ PT_DEFINE_SWIFT_MANGLED_LOOKUP_HOOK(
     swift_getTypeByMangledNameInEnvironmentInMetadataState,
     (size_t metadataState, const char *typeNameStart, size_t typeNameLength, const void *environment, const void * const *genericArgs),
     (metadataState, typeNameStart, typeNameLength, environment, genericArgs))
-PT_DEFINE_SWIFT_MANGLED_LOOKUP_HOOK(
-    pt_swift_getTypeByMangledName,
-    swift_getTypeByMangledName,
-    (size_t metadataState, const char *typeNameStart, size_t typeNameLength, const void * const *origGenericArgs, void *substGenericParam, void *substWitnessTable),
-    (metadataState, typeNameStart, typeNameLength, origGenericArgs, substGenericParam, substWitnessTable))
 
 static BOOL pt_should_hide_swift_protocol_descriptor_uncached(const void *protocol) {
     if (protocol == NULL || (((uintptr_t)protocol & 0x3U) != 0U) || !pt_is_valid_user_pointer(protocol)) {
@@ -1204,6 +1213,9 @@ static BOOL pt_should_hide_swift_protocol_descriptor_uncached(const void *protoc
         return YES;
     }
     if (!pt_is_compat13_7_active()) {
+        return NO;
+    }
+    if (img == NULL || (!PT_HAS_PREFIX_LIT(img, "/System/") && !PT_HAS_PREFIX_LIT(img, "/usr/lib/"))) {
         return NO;
     }
     static const char *const kCompat13Protocols[] = {
@@ -1354,14 +1366,21 @@ __attribute__((visibility("hidden"))) BOOL pt_is_hidden_macos_only_dlsym_symbol(
 
 static void *pt_dlsym(void *handle, const char *symbol);
 
-static void *pt_dlsym_resolve_compat13_cf_version(void) {
+static void *pt_dlsym_resolve_compat_cf_version(void) {
     static const double s_compat13_cf_version = 1677.104;
-    return pt_is_compat13_7_active() ? (void *)&s_compat13_cf_version : NULL;
+    static const double s_compat18_cf_version = 3339.0;
+    uint32_t clamp = pt_get_compat_version_clamp();
+    if (clamp == 0x000D0700U) {
+        return (void *)&s_compat13_cf_version;
+    }
+    if (clamp == 0x00120300U) {
+        return (void *)&s_compat18_cf_version;
+    }
+    return NULL;
 }
 
-
-PT_DLSYM_DYNAMIC("kCFCoreFoundationVersionNumber", pt_dlsym_resolve_compat13_cf_version)
-PT_DLSYM_DYNAMIC("NSFoundationVersionNumber", pt_dlsym_resolve_compat13_cf_version)
+PT_DLSYM_DYNAMIC("kCFCoreFoundationVersionNumber", pt_dlsym_resolve_compat_cf_version)
+PT_DLSYM_DYNAMIC("NSFoundationVersionNumber", pt_dlsym_resolve_compat_cf_version)
 
 __attribute__((visibility("hidden"))) void *pt_route_dlsym_symbol_for_app(const char *symbol) {
     return pt_interpose_registry_lookup(symbol, pt_is_compat13_7_active() ? true : false);
@@ -1435,7 +1454,9 @@ static void *pt_dlsym(void *handle, const char *symbol) {
                 return NULL;
             }
         } else if (pt_is_hidden_macos_only_dlsym_symbol(symbol) ||
-                   (pt_is_compat13_7_active() && pt_is_compat13_hidden_swift_dlsym_symbol(symbol))) {
+                   (pt_is_compat13_7_active() &&
+                    (strcmp(symbol, "MTLCopyAllDevices") == 0 ||
+                     pt_is_compat13_hidden_swift_dlsym_symbol(symbol)))) {
             PT_DEBUG_TRACE("dyld", "hid macOS-only symbol=%s", symbol);
             pt_set_synthetic_dlerror("symbol not found");
             return NULL;
@@ -1453,49 +1474,102 @@ static void *pt_dlsym(void *handle, const char *symbol) {
     }
     void *sym = NULL;
     BOOL resolved_rtld_next = NO;
+    BOOL rtld_next_searched_after_caller = NO;
     if (handle == RTLD_NEXT && caller != NULL && symbol != NULL) {
         const void *scaller = pt_strip_return_addr((uintptr_t)caller);
         const struct mach_header *caller_hdr = dyld_image_header_containing_address(scaller);
         if (caller_hdr != NULL) {
-            uint32_t count = _dyld_image_count();
-            uint32_t caller_idx = UINT32_MAX;
-            for (uint32_t i = 0; i < count; i++) {
-                if (_dyld_get_image_header(i) == caller_hdr) {
-                    caller_idx = i;
-                    break;
+            typedef struct {
+                const struct mach_header *caller_hdr;
+                uint64_t gen;
+                BOOL app_caller;
+                BOOL valid;
+                void *sym;
+                char name[128];
+            } pt_rtld_next_cache_entry_t;
+            static os_unfair_lock s_rtld_next_cache_lock = OS_UNFAIR_LOCK_INIT;
+            static pt_rtld_next_cache_entry_t s_rtld_next_cache[128];
+
+            size_t sym_len = strnlen(symbol, 128);
+            uint64_t cur_gen = atomic_load_explicit(&s_dyld_generation, memory_order_acquire);
+            size_t cache_slot = 0;
+            BOOL use_cache = (sym_len < 128U);
+            if (use_cache) {
+                uint64_t h = (uint64_t)(uintptr_t)caller_hdr ^ (app_caller ? 0x9e3779b97f4a7c15ULL : 0ULL);
+                for (size_t k = 0; k < sym_len; k++) {
+                    h = (h * 1315423911ULL) ^ (uint8_t)symbol[k];
                 }
+                cache_slot = (size_t)(h & 127U);
+                os_unfair_lock_lock(&s_rtld_next_cache_lock);
+                pt_rtld_next_cache_entry_t *ce = &s_rtld_next_cache[cache_slot];
+                if (ce->valid &&
+                    ce->gen == cur_gen &&
+                    ce->caller_hdr == caller_hdr &&
+                    ce->app_caller == app_caller &&
+                    strcmp(ce->name, symbol) == 0) {
+                    sym = ce->sym;
+                    resolved_rtld_next = (sym != NULL);
+                    rtld_next_searched_after_caller = YES;
+                }
+                os_unfair_lock_unlock(&s_rtld_next_cache_lock);
             }
-            if (caller_idx != UINT32_MAX) {
-                for (uint32_t j = caller_idx + 1U; j < count; j++) {
-                    const struct mach_header *img_hdr = _dyld_get_image_header(j);
-                    const char *img_name = _dyld_get_image_name(j);
-                    if (img_name == NULL) {
-                        continue;
+            if (!rtld_next_searched_after_caller) {
+                uint32_t count = _dyld_image_count();
+                uint32_t caller_idx = UINT32_MAX;
+                for (uint32_t i = 0; i < count; i++) {
+                    if (_dyld_get_image_header(i) == caller_hdr) {
+                        caller_idx = i;
+                        break;
                     }
-                    if (app_caller &&
-                        (pt_is_hidden_dyld_image_header(img_hdr) ||
-                         pt_is_hidden_dyld_image_name(img_name) ||
-                         pt_is_post13_7_hidden_framework_path(img_name))) {
-                        continue;
-                    }
-                    if (strstr(img_name, "PlayTools") != NULL ||
-                        strstr(img_name, "AKInterface") != NULL ||
-                        strstr(img_name, "UserPlugins") != NULL) {
-                        continue;
-                    }
-                    void *h = dlopen(img_name, RTLD_LAZY | RTLD_NOLOAD | RTLD_FIRST);
-                    if (h != NULL) {
-                        void *cand = dlsym(h, symbol);
-                        dlclose(h);
-                        if (cand != NULL) {
-                            sym = cand;
-                            resolved_rtld_next = YES;
-                            break;
+                }
+                if (caller_idx != UINT32_MAX) {
+                    rtld_next_searched_after_caller = YES;
+                    for (uint32_t j = caller_idx + 1U; j < count; j++) {
+                        const struct mach_header *img_hdr = _dyld_get_image_header(j);
+                        const char *img_name = _dyld_get_image_name(j);
+                        if (img_name == NULL) {
+                            continue;
                         }
+                        if (app_caller &&
+                            (pt_is_hidden_dyld_image_header(img_hdr) ||
+                             pt_is_hidden_dyld_image_name(img_name) ||
+                             pt_is_post13_7_hidden_framework_path(img_name))) {
+                            continue;
+                        }
+                        if (strstr(img_name, "PlayTools") != NULL ||
+                            strstr(img_name, "AKInterface") != NULL ||
+                            strstr(img_name, "UserPlugins") != NULL) {
+                            continue;
+                        }
+                        void *h = dlopen(img_name, RTLD_LAZY | RTLD_NOLOAD | RTLD_FIRST);
+                        if (h != NULL) {
+                            void *cand = dlsym(h, symbol);
+                            dlclose(h);
+                            if (cand != NULL) {
+                                sym = cand;
+                                resolved_rtld_next = YES;
+                                break;
+                            }
+                        }
+                    }
+                    if (use_cache) {
+                        os_unfair_lock_lock(&s_rtld_next_cache_lock);
+                        pt_rtld_next_cache_entry_t *ce = &s_rtld_next_cache[cache_slot];
+                        ce->caller_hdr = caller_hdr;
+                        ce->gen = cur_gen;
+                        ce->app_caller = app_caller;
+                        ce->sym = sym;
+                        memcpy(ce->name, symbol, sym_len + 1U);
+                        ce->valid = YES;
+                        os_unfair_lock_unlock(&s_rtld_next_cache_lock);
                     }
                 }
             }
         }
+    }
+    if (!resolved_rtld_next && rtld_next_searched_after_caller) {
+        pt_set_synthetic_dlerror("symbol not found");
+        return NULL;
     }
     if (!resolved_rtld_next) {
         void *temp_self_handle = NULL;
@@ -1586,7 +1660,6 @@ PT_INTERPOSE(pt_dlopen_preflight, dlopen_preflight)
 PT_INTERPOSE(pt_dlclose, dlclose)
 PT_INTERPOSE(pt_dlsym, dlsym)
 PT_INTERPOSE(pt_dlerror, dlerror)
-PT_INTERPOSE_WEAK(pt_swift_getTypeByMangledName, swift_getTypeByMangledName)
 PT_INTERPOSE_WEAK(pt_swift_getTypeByMangledNameInContext, swift_getTypeByMangledNameInContext)
 PT_INTERPOSE_WEAK_NAMED_FLAGS(pt_swift_getTypeByMangledNameInContext2, swift_getTypeByMangledNameInContext2, "swift_getTypeByMangledNameInContext2", PT_DLSYM_FLAG_HIDE_IN_COMPAT13_7)
 PT_INTERPOSE_WEAK(pt_swift_getTypeByMangledNameInContextInMetadataState, swift_getTypeByMangledNameInContextInMetadataState)

@@ -31,8 +31,13 @@ private func ptPluginContainerDyldAddImageCallback(
           let fname = info.dli_fname else {
         return
     }
+    let hasPending = ptPluginPendingPathsLock.withLock {
+        !ptPluginPendingPaths.isEmpty || !ptPluginTrustedBridgePaths.isEmpty
+    }
+    guard hasPending || pt_is_registered_hidden_module(fname) else { return }
+
     let pathStr = String(cString: fname)
-    let resolvedPath = ptPluginCanonicalPath(URL(fileURLWithPath: pathStr))
+    let resolvedPath = hasPending ? ptPluginCanonicalPath(URL(fileURLWithPath: pathStr)) : pathStr
     let (matchesPending, matchesTrusted) = ptPluginPendingPathsLock.withLock {
         (
             ptPluginPendingPaths.contains(pathStr) || ptPluginPendingPaths.contains(resolvedPath),
@@ -327,11 +332,12 @@ public final class PTPluginContainer: @unchecked Sendable {
             )
         }
 
+        let builtInBridgeDir = Self.canonicalURL(Self.defaultBuiltInAutomationBridgeDirectory())
         let alreadyLoadedBridge = combinedRecords.contains { record in
-            record.status == .loaded && (
-                record.identifier.localizedCaseInsensitiveContains("coverusebridge")
-                    || record.dylibPath.hasSuffix("/CoverUseBridge.dylib")
-            )
+            let recordDir = Self.canonicalURL(URL(fileURLWithPath: record.dylibPath)).deletingLastPathComponent()
+            return record.status == .loaded &&
+                recordDir == builtInBridgeDir &&
+                URL(fileURLWithPath: record.dylibPath).lastPathComponent == "CoverUseBridge.dylib"
         }
         if !safeMode && !alreadyLoadedBridge && pt_has_automation_bootstrap() {
             let builtInDir = Self.defaultBuiltInAutomationBridgeDirectory()
@@ -477,6 +483,12 @@ public final class PTPluginContainer: @unchecked Sendable {
                     log("Plugin validation failed [\(manifest.identifier)]: \(reason)", force: true)
                 }
             } catch {
+                if item.manifestURL.lastPathComponent.hasSuffix(".manifest.json") {
+                    let stem = String(item.manifestURL.lastPathComponent.dropLast(".manifest.json".count))
+                    let siblingDylib = item.root.appendingPathComponent("\(stem).dylib")
+                    claimedPaths.insert(Self.canonicalURL(siblingDylib).path)
+                    claimedPaths.insert(siblingDylib.standardizedFileURL.path)
+                }
                 let msg = "Manifest decode failed (\(fallbackId)): \(error.localizedDescription)"
                 records.append(PTPluginLoadRecord(
                     identifier: fallbackId,
@@ -590,8 +602,8 @@ public final class PTPluginContainer: @unchecked Sendable {
             let rawPath = descriptor.dylibURL.path
             let resolvedPath = resolvedURL.path
             let isTrustedBridge = descriptor.dylibURL.lastPathComponent == "CoverUseBridge.dylib"
-                && (resolvedURL.deletingLastPathComponent().standardizedFileURL == builtInBridgeDir
-                    || pt_has_automation_bootstrap())
+                && resolvedURL.deletingLastPathComponent().standardizedFileURL == builtInBridgeDir
+                && pt_has_automation_bootstrap()
             updatePendingPaths(raw: rawPath, resolved: resolvedPath, trusted: isTrustedBridge, insert: true)
             defer {
                 updatePendingPaths(raw: rawPath, resolved: resolvedPath, trusted: isTrustedBridge, insert: false)

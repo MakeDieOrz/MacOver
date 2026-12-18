@@ -77,6 +77,7 @@ static const pt_device_profile_t s_device_profiles[] = {
     { "iPad16,6",   "J720AP",  "Apple M4",         "Apple M4 GPU",      9, 3, 6, 8ULL << 30,  CPUFAMILY_ARM_DONAN,              "RELEASE_ARM64_T8132", "t8132", "iPad Pro 13-inch (M4)",                 "MVX23", "A2925", YES, 2064, 2752, 2.0, 120, 1009, "applegpu_g16g", 10, "G16G", 17, 99, 0x14, 3482895411U, YES },
     { "iPad17,3",   "J820AP",  "Apple M5",         "Apple M5 GPU",      9, 3, 6, 12ULL << 30, CPUFAMILY_ARM_HIDRA,              "RELEASE_ARM64_T8142", "t8142", "iPad Pro 13-inch (M5)",                 "MD8R4", "A3360", YES, 2064, 2752, 2.0, 120, 1010, "applegpu_g18g", 10, "G18G", 26, 99, 0x16, 2739481651U, YES },
     { "iPhone12,5", "D431AP",  "Apple A13 Bionic", "Apple A13 GPU",     6, 2, 4, 4ULL << 30,  CPUFAMILY_ARM_LIGHTNING_THUNDER,  "RELEASE_ARM64_T8030", "t8030", "iPhone 11 Pro Max",                     "MWHD2", "A2161", NO,  1242, 2688, 3.0, 60,  1006, "applegpu_g12p",  4, "G12P", 13, 99, 0x06, 1790878510U, YES },
+    { "iPhone13,4", "D54pAP",  "Apple A14 Bionic", "Apple A14 GPU",     6, 2, 4, 6ULL << 30,  CPUFAMILY_ARM_FIRESTORM_ICESTORM, "RELEASE_ARM64_T8101", "t8101", "iPhone 12 Pro Max",                     "MGC03", "A2342", NO,  1284, 2778, 3.0, 60,  1007, "applegpu_g13p",  4, "G13P", 14, 99, 0x08, 2548319201U, YES },
     { "iPhone14,3", "D64AP",   "Apple A15 Bionic", "Apple A15 GPU",     6, 2, 4, 6ULL << 30,  CPUFAMILY_ARM_BLIZZARD_AVALANCHE, "RELEASE_ARM64_T8110", "t8110", "iPhone 13 Pro Max",                     "MLL63", "A2484", NO,  1284, 2778, 3.0, 120, 1008, "applegpu_g14p",  5, "G14P", 15, 99, 0x0A, 1179926470U, YES },
     { "iPhone15,3", "D74AP",   "Apple A16 Bionic", "Apple A16 GPU",     6, 2, 4, 6ULL << 30,  CPUFAMILY_ARM_EVEREST_SAWTOOTH,   "RELEASE_ARM64_T8120", "t8120", "iPhone 14 Pro Max",                     "MQ8N3", "A2651", NO,  1290, 2796, 3.0, 120, 1008, "applegpu_g15p",  5, "G15P", 16, 99, 0x0C, 2816236405U, YES },
     { "iPhone16,2", "D84AP",   "Apple A17 Pro",    "Apple A17 Pro GPU", 6, 2, 4, 8ULL << 30,  CPUFAMILY_ARM_COLL,               "RELEASE_ARM64_T8130", "t8130", "iPhone 15 Pro Max",                     "MU683", "A2849", NO,  1290, 2796, 3.0, 120, 1009, "applegpu_g16p",  6, "G16P", 17, 99, 0x0E, 2376455129U, YES },
@@ -88,7 +89,7 @@ static _Atomic(const pt_device_profile_t *) s_active_device_profile = &s_device_
 
 static const pt_device_profile_t *pt_device_profile_for_model(const char *model) {
     static const size_t kDefaultIPadIdx = 2;    // iPad13,8
-    static const size_t kDefaultIPhoneIdx = 10; // iPhone17,2
+    static const size_t kDefaultIPhoneIdx = 11; // iPhone17,2
     if (model != NULL && model[0] != '\0') {
         size_t count = sizeof(s_device_profiles) / sizeof(s_device_profiles[0]);
         for (size_t i = 0; i < count; i++) {
@@ -1014,15 +1015,22 @@ static int pt_parse_reported_ios_override_mode_cstr(const char *raw_mode) {
 
 static const char *pt_newest_model_for_ios_major(BOOL is_ipad, int ios_major) {
     size_t count = sizeof(s_device_profiles) / sizeof(s_device_profiles[0]);
-    for (size_t i = count; i > 0; i--) {
-        size_t idx = i - 1U;
-        if (s_device_profiles[idx].is_ipad == is_ipad &&
-            ios_major >= s_device_profiles[idx].min_ios_major &&
-            ios_major <= s_device_profiles[idx].max_ios_major) {
-            return s_device_profiles[idx].model;
+    const pt_device_profile_t *best = NULL;
+    for (size_t i = 0; i < count; i++) {
+        const pt_device_profile_t *cand = &s_device_profiles[i];
+        if (cand->is_ipad != is_ipad ||
+            ios_major < cand->min_ios_major ||
+            ios_major > cand->max_ios_major) {
+            continue;
+        }
+        if (best == NULL ||
+            cand->min_ios_major > best->min_ios_major ||
+            (cand->min_ios_major == best->min_ios_major &&
+             cand->max_apple_gpu_family > best->max_apple_gpu_family)) {
+            best = cand;
         }
     }
-    return NULL;
+    return (best != NULL) ? best->model : NULL;
 }
 
 static const char *pt_coerce_model_for_ios_major(const char *model, int ios_major) {
@@ -1066,6 +1074,56 @@ static const char *pt_coerce_model_for_ios_major(const char *model, int ios_majo
     return (m != NULL) ? m : "iPhone12,5";
 }
 
+static const pt_device_profile_t *pt_coerce_profile_for_host_gpu_family_resolved(
+    const pt_device_profile_t *prof,
+    int eff_ios_major,
+    BOOL bypass_enabled,
+    int32_t hostFam
+) {
+    if (prof == NULL || !bypass_enabled) {
+        return prof;
+    }
+    if (prof->max_apple_gpu_family <= hostFam) {
+        return prof;
+    }
+    const pt_device_profile_t *best = NULL;
+    size_t count = sizeof(s_device_profiles) / sizeof(s_device_profiles[0]);
+    for (size_t i = 0; i < count; i++) {
+        const pt_device_profile_t *cand = &s_device_profiles[i];
+        if (cand->is_ipad != prof->is_ipad || cand->max_apple_gpu_family > hostFam) {
+            continue;
+        }
+        if (eff_ios_major > 0 &&
+            (eff_ios_major < cand->min_ios_major || eff_ios_major > cand->max_ios_major)) {
+            continue;
+        }
+        if (best == NULL ||
+            cand->max_apple_gpu_family > best->max_apple_gpu_family ||
+            (cand->max_apple_gpu_family == best->max_apple_gpu_family &&
+             cand->min_ios_major > best->min_ios_major)) {
+            best = cand;
+        }
+    }
+    if (best == NULL) {
+        for (size_t i = 0; i < count; i++) {
+            const pt_device_profile_t *cand = &s_device_profiles[i];
+            if (cand->is_ipad == prof->is_ipad && cand->max_apple_gpu_family <= hostFam &&
+                (best == NULL || cand->max_apple_gpu_family > best->max_apple_gpu_family)) {
+                best = cand;
+            }
+        }
+    }
+    return (best != NULL) ? best : prof;
+}
+
+static const pt_device_profile_t *pt_coerce_profile_for_host_gpu_family(const pt_device_profile_t *prof, int eff_ios_major) {
+    BOOL bypass = (!atomic_load_explicit(&s_reported_ios_override_forced_off, memory_order_acquire) &&
+                   !pt_is_safe_mode_env_active() &&
+                   pt_is_bypass_enabled());
+    int32_t hostFam = bypass ? pt_infer_host_apple_gpu_family() : 0;
+    return pt_coerce_profile_for_host_gpu_family_resolved(prof, eff_ios_major, bypass, hostFam);
+}
+
 static void pt_publish_active_profile(const pt_device_profile_t *profile, const char *model, const char *oem) {
     atomic_store_explicit(&s_active_device_profile, profile, memory_order_release);
     atomic_store_explicit(&s_active_device_model, model, memory_order_release);
@@ -1107,16 +1165,27 @@ static void pt_init_early_device_info(void) {
 
     const char *base_model = has_model ? parsed_model : "iPad13,8";
     const char *effective_model = base_model;
+    int eff_ios_major = 0;
+    BOOL bypass_gpu = NO;
+    int32_t host_gpu_fam = 0;
     if (!safe_or_forced_off) {
-        int eff_ios_major = pt_effective_ios_major_for_override(override_mode);
+        eff_ios_major = pt_effective_ios_major_for_override(override_mode);
         effective_model = pt_coerce_model_for_ios_major(base_model, eff_ios_major);
+        bypass_gpu = pt_is_bypass_enabled();
+        if (bypass_gpu) {
+            host_gpu_fam = pt_infer_host_apple_gpu_family();
+        }
     }
 
     os_unfair_lock_lock(&s_device_info_lock);
     strlcpy(s_uncoerced_device_model, base_model, sizeof(s_uncoerced_device_model));
     atomic_store_explicit(&s_has_uncoerced_device_model, YES, memory_order_release);
-    const pt_device_profile_t *profile = pt_set_cached_device_profile_from_model(
-        effective_model,
+    const pt_device_profile_t *profile = pt_device_profile_for_model(effective_model);
+    if (!safe_or_forced_off && bypass_gpu) {
+        profile = pt_coerce_profile_for_host_gpu_family_resolved(profile, eff_ios_major, YES, host_gpu_fam);
+    }
+    profile = pt_set_cached_device_profile_from_model(
+        profile->model,
         s_early_device_model, sizeof(s_early_device_model),
         s_early_oem_id, sizeof(s_early_oem_id));
     pt_publish_active_profile(profile, profile->model, profile->oem_id);
@@ -1167,9 +1236,15 @@ __attribute__((visibility("hidden"))) void pt_init_device_info(void) {
     int eff_ios_major = 0;
     BOOL safe_or_forced_off = (atomic_load_explicit(&s_reported_ios_override_forced_off, memory_order_acquire) ||
                                pt_is_safe_mode_env_active());
+    BOOL bypass_gpu = NO;
+    int32_t host_gpu_fam = 0;
     if (!safe_or_forced_off) {
         const char *eff_ver = pt_get_spoofed_ios_version_cstr();
         eff_ios_major = (eff_ver != NULL) ? atoi(eff_ver) : 0;
+        bypass_gpu = pt_is_bypass_enabled();
+        if (bypass_gpu) {
+            host_gpu_fam = pt_infer_host_apple_gpu_family();
+        }
     }
 
     os_unfair_lock_lock(&s_device_info_lock);
@@ -1192,8 +1267,13 @@ __attribute__((visibility("hidden"))) void pt_init_device_info(void) {
         } else if (!safe_or_forced_off && eff_ios_major > 0) {
             eff_m = pt_coerce_model_for_ios_major(eff_m, eff_ios_major);
         }
+        final_profile = pt_device_profile_for_model(eff_m);
+        if (!safe_or_forced_off && bypass_gpu) {
+            final_profile = pt_coerce_profile_for_host_gpu_family_resolved(
+                final_profile, eff_ios_major, YES, host_gpu_fam);
+        }
         final_profile = pt_set_cached_device_profile_from_model(
-            eff_m,
+            final_profile->model,
             s_final_device_model, sizeof(s_final_device_model),
             s_final_oem_id, sizeof(s_final_oem_id));
         published_model = final_profile->model;
@@ -1236,7 +1316,8 @@ static void pt_ensure_device_info_initialized(void) {
 
 __attribute__((visibility("hidden"))) const pt_device_profile_t *pt_get_active_device_profile(void) {
     pt_ensure_device_info_initialized();
-    return atomic_load_explicit(&s_active_device_profile, memory_order_acquire);
+    const pt_device_profile_t *prof = atomic_load_explicit(&s_active_device_profile, memory_order_acquire);
+    return pt_coerce_profile_for_host_gpu_family(prof, 0);
 }
 
 __attribute__((visibility("hidden"))) const char *pt_get_device_model_cstr(void) {
@@ -1724,6 +1805,96 @@ static BOOL pt_is_availability_app_caller_fp(const void *caller, const void *fra
 __attribute__((visibility("hidden")))
 BOOL pt_is_availability_app_caller(const void *caller) {
     return pt_is_availability_app_caller_fp(caller, __builtin_frame_address(0));
+}
+
+static BOOL pt_is_pi_osver_trampoline_frame(const void *addr, const char *img) {
+    if (addr == NULL || img == NULL) {
+        return NO;
+    }
+    if (pt_is_address_in_playtools(addr) ||
+        strstr(img, "libswiftCore") != NULL ||
+        strstr(img, "libswiftFoundation") != NULL ||
+        strstr(img, "/libobjc.A.dylib") != NULL ||
+        strstr(img, "/FoundationEssentials.framework/") != NULL) {
+        return YES;
+    }
+    if (strstr(img, "/Foundation.framework/") != NULL) {
+        Dl_info info = {0};
+        if (dladdr(addr, &info) != 0 && info.dli_sname != NULL) {
+            const char *sn = info.dli_sname;
+            return (strstr(sn, "ProcessInfo") != NULL ||
+                    strstr(sn, "operatingSystemVersion") != NULL ||
+                    strstr(sn, "KeyValue") != NULL ||
+                    strstr(sn, "valueForKey") != NULL ||
+                    strstr(sn, "NSGetUsingKeyValue") != NULL ||
+                    strstr(sn, "NSGetValueWithMethod") != NULL ||
+                    strstr(sn, "Invocation") != NULL ||
+                    strstr(sn, "performSelector") != NULL ||
+                    strstr(sn, "Selector") != NULL ||
+                    strstr(sn, "_NSSwiftProcessInfo") != NULL);
+        }
+        return NO;
+    }
+    if (strstr(img, "/CoreFoundation.framework/") != NULL) {
+        Dl_info info = {0};
+        if (dladdr(addr, &info) != 0 && info.dli_sname != NULL) {
+            const char *sn = info.dli_sname;
+            return (strstr(sn, "invoking") != NULL ||
+                    strstr(sn, "forwarding") != NULL ||
+                    strstr(sn, "NSInvocation") != NULL);
+        }
+        return NO;
+    }
+    return NO;
+}
+
+static BOOL pt_is_processinfo_osver_app_caller_fp(const void *caller, const void *frame_ptr) {
+    if (!atomic_load_explicit(&s_libsystem_ready, memory_order_acquire) || pt_is_in_internal_scope()) {
+        return NO;
+    }
+    const void *scaller = pt_strip_return_addr((uintptr_t)caller);
+    if (!pt_is_system_or_playtools_caller(scaller)) {
+        return YES;
+    }
+    const char *img = (scaller != NULL) ? dyld_image_path_containing_address(scaller) : NULL;
+    if (!pt_is_pi_osver_trampoline_frame(scaller, img)) {
+        return NO;
+    }
+    pthread_t self_thr = pthread_self();
+    uintptr_t stack_top = (uintptr_t)pthread_get_stackaddr_np(self_thr);
+    size_t stack_sz = pthread_get_stacksize_np(self_thr);
+    if (stack_top == 0 || stack_sz < 64 || stack_top < stack_sz) {
+        return NO;
+    }
+    uintptr_t stack_bot = stack_top - stack_sz;
+    uintptr_t fp = (uintptr_t)frame_ptr;
+    for (int depth = 0; depth < PT_MAX_CALLER_UNWIND_DEPTH; depth++) {
+        if (fp < stack_bot || fp + 16U > stack_top || (fp & 0x7U) != 0) {
+            break;
+        }
+        const uintptr_t *frame = (const uintptr_t *)fp;
+        uintptr_t next_fp = frame[0];
+        const void *slr = pt_strip_return_addr(frame[1]);
+        if (slr != NULL) {
+            if (!pt_is_system_or_playtools_caller(slr)) {
+                return YES;
+            }
+            const char *pimg = dyld_image_path_containing_address(slr);
+            if (!pt_is_pi_osver_trampoline_frame(slr, pimg)) {
+                return NO;
+            }
+        }
+        if (next_fp <= fp) {
+            break;
+        }
+        fp = next_fp;
+    }
+    return NO;
+}
+
+__attribute__((visibility("hidden")))
+BOOL pt_is_processinfo_osver_app_caller(const void *caller) {
+    return pt_is_processinfo_osver_app_caller_fp(caller, __builtin_frame_address(0));
 }
 
 static uint32_t pt_parse_packed_os_version_cstr(const char *ver_cstr) {

@@ -21,6 +21,8 @@ __attribute__((visibility("hidden")))
 @interface PSVirtualMotionChannel : NSObject {
 @public
     BOOL _active;
+    BOOL _hasExplicitInterval;
+    NSTimeInterval _explicitInterval;
     uint64_t _gen;
     double _lastMonoSec;
     id _lastSample;
@@ -31,6 +33,13 @@ __attribute__((visibility("hidden")))
 @end
 
 @implementation PSVirtualMotionChannel
+- (instancetype)init {
+    self = [super init];
+    if (self != nil) {
+        _explicitInterval = 0.01;
+    }
+    return self;
+}
 - (void)cancelTimer {
     if (_timer != nil) {
         dispatch_source_cancel(_timer);
@@ -105,11 +114,32 @@ __attribute__((visibility("hidden")))
 @property (nonatomic, assign) uint64_t generation;
 @property (nonatomic, strong) NSDate *startDate;
 @property (nonatomic, strong) dispatch_source_t timer;
+@property (nonatomic, strong) dispatch_queue_t callbackQueue;
 @end
 
 @implementation PSVirtualPedometerState
+- (instancetype)init {
+    self = [super init];
+    if (self != nil) {
+        _callbackQueue = dispatch_queue_create("com.apple.CoreMotion.pedometer.callbacks", DISPATCH_QUEUE_SERIAL);
+    }
+    return self;
+}
 - (void)dealloc {
     if (_timer) { dispatch_source_cancel(_timer); _timer = nil; }
+}
+@end
+
+__attribute__((visibility("hidden")))
+@interface PSVirtualActivityPayload : NSObject {
+@public
+    NSDate *_startDate;
+}
+@end
+
+@implementation PSVirtualActivityPayload
++ (void)load {
+    pt_register_hidden_class("PSVirtualActivityPayload");
 }
 @end
 
@@ -123,6 +153,7 @@ static const char kPSRealAlignedTimestampKey = 0;
 static const char kPSRealAlignedContinuousTimestampKey = 0;
 static const char kPSRealDMMagneticFieldKey = 0;
 static const char kPSPedometerPayloadKey = 0;
+static const char kPSActivityPayloadKey = 0;
 static _Atomic uint64_t s_ps_motion_tick = 1ULL;
 
 static os_unfair_lock s_ps_cm_clock_lock = OS_UNFAIR_LOCK_INIT;
@@ -249,9 +280,13 @@ static id ps_cm_assoc_state(id obj, const void *key, Class stateCls, BOOL create
     if (obj == nil) {
         return nil;
     }
+    id st = objc_getAssociatedObject(obj, key);
+    if (st != nil || !createIfMissing) {
+        return st;
+    }
     @synchronized (obj) {
-        id st = objc_getAssociatedObject(obj, key);
-        if (st == nil && createIfMissing) {
+        st = objc_getAssociatedObject(obj, key);
+        if (st == nil) {
             st = [[stateCls alloc] init];
             objc_setAssociatedObject(obj, key, st, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
@@ -288,8 +323,8 @@ static inline PSVirtualAltimeterState *ps_altimeter_state(id alt, BOOL createIfM
 
 typedef struct {
     CMQuaternion baseQuat;
-    CMMagneticField worldMag;
-    double baseHeadingDeg;
+    CMMagneticField northWorldMag;
+    double arbitraryYawOffset;
     double baseHeadingAccuracy;
     double basePressureKPa;
 } PSCMLaunchBaseline;
@@ -345,14 +380,14 @@ static const PSCMLaunchBaseline *ps_cm_launch_baseline(void) {
             q = (CMQuaternion){ .x = 0.0, .y = 0.0, .z = 0.0, .w = 1.0 };
         }
         s_base.baseQuat = q;
-        s_base.baseHeadingDeg = ps_cm_rng_uniform01(&seed) * 360.0;
+        s_base.arbitraryYawOffset = ps_cm_rng_uniform01(&seed) * (2.0 * M_PI);
         s_base.baseHeadingAccuracy = 10.0 + ps_cm_rng_uniform01(&seed) * 12.0;
         double horizMag = 18.0 + ps_cm_rng_uniform01(&seed) * 8.0;
         double vertMag = -47.0 + ps_cm_rng_uniform01(&seed) * 10.0;
-        double magAz = ps_cm_rng_uniform01(&seed) * (2.0 * M_PI);
-        s_base.worldMag = (CMMagneticField){
-            .x = horizMag * cos(magAz),
-            .y = horizMag * sin(magAz),
+        // NWU North world frame (+X = Magnetic North, +Y = West, +Z = Up)
+        s_base.northWorldMag = (CMMagneticField){
+            .x = horizMag,
+            .y = 0.0,
             .z = vertMag
         };
         s_base.basePressureKPa = 100.6 + ps_cm_rng_uniform01(&seed) * 1.5;
@@ -384,26 +419,34 @@ static BOOL ps_is_virtual_motion_sample(id sample) {
     return (ps_motion_sample_payload(sample, NO) != nil) || (ps_attitude_payload(sample, NO) != nil);
 }
 
+static double ps_cm_uptime_seconds_now(void) {
+    uint64_t ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (ns > 0ULL) {
+        return (double)ns * 1e-9;
+    }
+    double up = [[NSProcessInfo processInfo] systemUptime];
+    return (isfinite(up) && up >= 0.0) ? up : 0.0;
+}
+
 static NSTimeInterval ps_cm_next_virtual_timestamp_locked(double up) {
-    static const double kMaxLeadSeconds = 0.01;
-    double ts = (isfinite(up) && up >= 0.0) ? up : 0.0;
-    if (ts <= s_ps_cm_last_virtual_ts) {
-        double nudged = s_ps_cm_last_virtual_ts + 0.0001;
-        double ceiling = ts + kMaxLeadSeconds;
-        ts = (nudged <= ceiling) ? nudged : ceiling;
-        if (ts < s_ps_cm_last_virtual_ts) {
-            ts = s_ps_cm_last_virtual_ts;
+    double safeUp = (isfinite(up) && up >= 0.0) ? up : 0.0;
+    // Slight hardware-delivery lag keeps timestamp strictly <= current systemUptime
+    double target = (safeUp > 0.0005) ? (safeUp - 0.0005) : 0.0;
+    if (target <= s_ps_cm_last_virtual_ts) {
+        target = s_ps_cm_last_virtual_ts + 1e-6;
+        if (target > safeUp) {
+            target = safeUp;
+        }
+        if (target < s_ps_cm_last_virtual_ts && safeUp >= s_ps_cm_last_virtual_ts) {
+            target = s_ps_cm_last_virtual_ts;
         }
     }
-    s_ps_cm_last_virtual_ts = ts;
-    return ts;
+    s_ps_cm_last_virtual_ts = target;
+    return target;
 }
 
 static NSTimeInterval ps_cm_next_virtual_timestamp(void) {
-    double up = [[NSProcessInfo processInfo] systemUptime];
-    if (!isfinite(up) || up < 0.0) {
-        up = 0.0;
-    }
+    double up = ps_cm_uptime_seconds_now();
     os_unfair_lock_lock(&s_ps_cm_clock_lock);
     double ts = ps_cm_next_virtual_timestamp_locked(up);
     os_unfair_lock_unlock(&s_ps_cm_clock_lock);
@@ -420,10 +463,7 @@ static NSTimeInterval ps_cm_aligned_real_timestamp(id sample, double rawTs, BOOL
         if (cached != nil) {
             return [cached doubleValue];
         }
-        double up = [[NSProcessInfo processInfo] systemUptime];
-        if (!isfinite(up) || up < 0.0) {
-            up = 0.0;
-        }
+        double up = ps_cm_uptime_seconds_now();
         double aligned;
         os_unfair_lock_lock(&s_ps_cm_clock_lock);
         if (!isfinite(rawTs) || rawTs <= 0.0) {
@@ -432,7 +472,7 @@ static NSTimeInterval ps_cm_aligned_real_timestamp(id sample, double rawTs, BOOL
             BOOL *hasOffsetPtr = isContinuous ? &s_ps_cm_has_real_cont_ts_offset : &s_ps_cm_has_real_ts_offset;
             double *offsetPtr = isContinuous ? &s_ps_cm_real_cont_ts_offset : &s_ps_cm_real_ts_offset;
             double candidate = *hasOffsetPtr ? (rawTs + *offsetPtr) : rawTs;
-            if (!isfinite(candidate) || candidate > up + 0.01 || candidate < 0.0 || (up - candidate) > 60.0) {
+            if (!isfinite(candidate) || candidate > up || candidate < 0.0 || (up - candidate) > 60.0) {
                 *offsetPtr = up - rawTs;
                 *hasOffsetPtr = YES;
                 candidate = up;
@@ -508,9 +548,13 @@ static PSVirtualAttitudePayload *ps_attitude_payload(id att, BOOL createIfMissin
     if (att == nil) {
         return nil;
     }
+    PSVirtualAttitudePayload *payload = objc_getAssociatedObject(att, &kPSAttitudePayloadKey);
+    if (payload != nil || !createIfMissing) {
+        return payload;
+    }
     @synchronized (att) {
-        PSVirtualAttitudePayload *payload = objc_getAssociatedObject(att, &kPSAttitudePayloadKey);
-        if (payload == nil && createIfMissing) {
+        payload = objc_getAssociatedObject(att, &kPSAttitudePayloadKey);
+        if (payload == nil) {
             payload = ps_make_initialized_attitude_payload((CMQuaternion){
                 .x = 0.00425, .y = 0.0006, .z = 0.0, .w = 0.99999079
             });
@@ -647,11 +691,11 @@ static PSVirtualMotionSamplePayload *ps_make_initialized_motion_payload_for_stat
         effState.rngState = rng;
     }
 
-    // Derive body-frame gravity, magnetic field, and Euler yaw from the coupled quaternion
-    CMRotationMatrix rot = ps_cm_rotmat_from_quat(q);
-    double m11 = rot.m11, m12 = rot.m12, m13 = rot.m13;
-    double m21 = rot.m21, m22 = rot.m22, m23 = rot.m23;
-    double m31 = rot.m31, m32 = rot.m32, m33 = rot.m33;
+    // Derive body-frame gravity, magnetic field, and heading coherently from physical NWU pose q
+    CMRotationMatrix rotPhys = ps_cm_rotmat_from_quat(q);
+    double m11 = rotPhys.m11, m12 = rotPhys.m12, m13 = rotPhys.m13;
+    double m21 = rotPhys.m21, m22 = rotPhys.m22, m23 = rotPhys.m23;
+    double m31 = rotPhys.m31, m32 = rotPhys.m32, m33 = rotPhys.m33;
 
     payload->_gravity = (CMAcceleration){ .x = -m31, .y = -m32, .z = -m33 };
     payload->_userAcceleration = userAcc;
@@ -665,8 +709,8 @@ static PSVirtualMotionSamplePayload *ps_make_initialized_motion_payload_for_stat
         .y = omega.y + gyroNoiseY,
         .z = omega.z + gyroNoiseZ
     };
-    // Rotate world-frame magnetic field into the same body frame as gravity (R^T * worldMag)
-    CMMagneticField wm = base->worldMag;
+    // Rotate NWU world magnetic field into body frame (R_phys^T * northWorldMag)
+    CMMagneticField wm = base->northWorldMag;
     payload->_magneticField = (CMMagneticField){
         .x = m11 * wm.x + m21 * wm.y + m31 * wm.z + magNoiseX,
         .y = m12 * wm.x + m22 * wm.y + m32 * wm.z + magNoiseY,
@@ -687,11 +731,7 @@ static PSVirtualMotionSamplePayload *ps_make_initialized_motion_payload_for_stat
         };
     }
     if (hasNorth) {
-        double yawRad = atan2(-m12, m22);
-        double deg = fmod(base->baseHeadingDeg - yawRad * (180.0 / M_PI), 360.0);
-        if (deg < 0.0) {
-            deg += 360.0;
-        }
+        double deg = fmod(atan2(-m22, m12) * (180.0 / M_PI) + 360.0, 360.0);
         payload->_heading = deg;
         payload->_headingAccuracy = base->baseHeadingAccuracy;
     } else {
@@ -699,11 +739,50 @@ static PSVirtualMotionSamplePayload *ps_make_initialized_motion_payload_for_stat
         payload->_headingAccuracy = -1.0;
     }
     if (includeAttitude) {
-        payload->_attitude = ps_make_virtual_attitude_with_quaternion(q);
+        CMQuaternion qAtt = q;
+        if (!hasNorth) {
+            double hz = -0.5 * base->arbitraryYawOffset;
+            CMQuaternion qz = { .w = cos(hz), .x = 0.0, .y = 0.0, .z = sin(hz) };
+            qAtt = (CMQuaternion){
+                .w = qz.w * q.w - qz.x * q.x - qz.y * q.y - qz.z * q.z,
+                .x = qz.w * q.x + qz.x * q.w + qz.y * q.z - qz.z * q.y,
+                .y = qz.w * q.y - qz.x * q.z + qz.y * q.w + qz.z * q.x,
+                .z = qz.w * q.z + qz.x * q.y - qz.y * q.x + qz.z * q.w
+            };
+        }
+        payload->_attitude = ps_make_virtual_attitude_with_quaternion(qAtt);
     }
     payload->_relativeAltitude = @(0.0);
     payload->_pressure = @(base->basePressureKPa);
     return payload;
+}
+
+__attribute__((visibility("hidden")))
+BOOL pt_cm_get_current_heading_and_mag(double *outMagHeadingDeg,
+                                     double *outAccuracyDeg,
+                                     double *outMagX,
+                                     double *outMagY,
+                                     double *outMagZ) {
+    const PSCMLaunchBaseline *base = ps_cm_launch_baseline();
+    PSVirtualMotionState *st = ps_shared_default_motion_state();
+    CMQuaternion q = base->baseQuat;
+    @synchronized (st) {
+        if (st.hasSimQuat) {
+            q = st.simQuat;
+        }
+    }
+    CMRotationMatrix rotPhys = ps_cm_rotmat_from_quat(q);
+    CMMagneticField wm = base->northWorldMag;
+    double mx = rotPhys.m11 * wm.x + rotPhys.m21 * wm.y + rotPhys.m31 * wm.z;
+    double my = rotPhys.m12 * wm.x + rotPhys.m22 * wm.y + rotPhys.m32 * wm.z;
+    double mz = rotPhys.m13 * wm.x + rotPhys.m23 * wm.y + rotPhys.m33 * wm.z;
+    double deg = fmod(atan2(-rotPhys.m22, rotPhys.m12) * (180.0 / M_PI) + 360.0, 360.0);
+    if (outMagHeadingDeg != NULL) *outMagHeadingDeg = deg;
+    if (outAccuracyDeg != NULL) *outAccuracyDeg = base->baseHeadingAccuracy;
+    if (outMagX != NULL) *outMagX = mx;
+    if (outMagY != NULL) *outMagY = my;
+    if (outMagZ != NULL) *outMagZ = mz;
+    return YES;
 }
 
 static PSVirtualMotionSamplePayload *ps_make_initialized_motion_payload(BOOL includeAttitude) {
@@ -714,9 +793,13 @@ static PSVirtualMotionSamplePayload *ps_motion_sample_payload(id sample, BOOL cr
     if (sample == nil) {
         return nil;
     }
+    PSVirtualMotionSamplePayload *payload = objc_getAssociatedObject(sample, &kPSMotionSamplePayloadKey);
+    if (payload != nil || !createIfMissing) {
+        return payload;
+    }
     @synchronized (sample) {
-        PSVirtualMotionSamplePayload *payload = objc_getAssociatedObject(sample, &kPSMotionSamplePayloadKey);
-        if (payload == nil && createIfMissing) {
+        payload = objc_getAssociatedObject(sample, &kPSMotionSamplePayloadKey);
+        if (payload == nil) {
             Class dmCls = objc_getClass("CMDeviceMotion");
             BOOL needAtt = (dmCls != Nil && [sample isKindOfClass:dmCls]);
             payload = ps_make_initialized_motion_payload_for_state(needAtt, nil);
@@ -765,16 +848,34 @@ static CMAltitudeData *ps_make_virtual_altitude_sample(BOOL isFirstSample) {
     return instance;
 }
 
-static NSTimeInterval ps_effective_mag_update_interval(id mgr) {
+static NSTimeInterval ps_effective_channel_interval(id mgr, ps_cm_channel_t ch) {
     PSVirtualMotionState *st = ps_motion_state(mgr, NO);
     if (st != nil) {
         @synchronized (st) {
-            if (st.hasExplicitMagUpdateInterval) {
-                return st.explicitMagUpdateInterval;
+            PSVirtualMotionChannel *c = [st channel:ch];
+            if (c->_hasExplicitInterval) {
+                return c->_explicitInterval;
             }
         }
     }
     return 0.01;
+}
+
+static double ps_cm_effective_sample_ts(id sample) {
+    if (sample == nil) {
+        return ps_cm_uptime_seconds_now();
+    }
+    PSVirtualMotionSamplePayload *p = ps_motion_sample_payload(sample, NO);
+    if (p != nil && p->_hasTimestamp) {
+        return p->_timestamp;
+    }
+    if ([sample respondsToSelector:@selector(timestamp)]) {
+        double t = ((double (*)(id, SEL))objc_msgSend)(sample, @selector(timestamp));
+        if (isfinite(t) && t > 0.0) {
+            return t;
+        }
+    }
+    return ps_cm_uptime_seconds_now();
 }
 
 static dispatch_source_t ps_create_suspended_motion_timer(id owner,
@@ -784,7 +885,10 @@ static dispatch_source_t ps_create_suspended_motion_timer(id owner,
     if (owner == nil || emitBlock == nil) {
         return nil;
     }
-    double sec = (isfinite(interval) && interval >= 0.01) ? interval : 0.01;
+    double sec = 0.01;
+    if (isfinite(interval)) {
+        sec = (interval < 0.01) ? 0.01 : ((interval > 60.0) ? 60.0 : interval);
+    }
     NSOperationQueue *targetQueue = queue ?: [NSOperationQueue mainQueue];
     __weak id weakOwner = owner;
     dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
@@ -793,6 +897,7 @@ static dispatch_source_t ps_create_suspended_motion_timer(id owner,
         return nil;
     }
     __weak dispatch_source_t weakTimer = timer;
+    __block atomic_bool inFlight = false;
     uint64_t ns = (uint64_t)(sec * (double)NSEC_PER_SEC);
     dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 0), ns, ns / 5ULL);
     dispatch_source_set_event_handler(timer, ^{
@@ -804,10 +909,17 @@ static dispatch_source_t ps_create_suspended_motion_timer(id owner,
             }
             return;
         }
+        if (atomic_exchange_explicit(&inFlight, true, memory_order_acq_rel)) {
+            return;
+        }
         [targetQueue addOperationWithBlock:^{
-            id innerOwner = weakOwner;
-            if (innerOwner != nil) {
-                emitBlock(innerOwner);
+            @try {
+                id innerOwner = weakOwner;
+                if (innerOwner != nil) {
+                    emitBlock(innerOwner);
+                }
+            } @finally {
+                atomic_store_explicit(&inFlight, false, memory_order_release);
             }
         }];
     });
@@ -1017,24 +1129,14 @@ static id ps_cm_pull_channel_sample(id self,
     if (st == nil) {
         return nil;
     }
-    NSTimeInterval iv = 0.01;
-    if (ch == PS_CM_CH_ACCEL) {
-        iv = ((CMMotionManager *)self).accelerometerUpdateInterval;
-    } else if (ch == PS_CM_CH_GYRO) {
-        iv = ((CMMotionManager *)self).gyroUpdateInterval;
-    } else if (ch == PS_CM_CH_DM) {
-        iv = ((CMMotionManager *)self).deviceMotionUpdateInterval;
-    }
+    NSTimeInterval iv = ps_effective_channel_interval(self, ch);
     @synchronized (st) {
-        if (ch == PS_CM_CH_MAG && st.hasExplicitMagUpdateInterval) {
-            iv = st.explicitMagUpdateInterval;
-        }
         PSVirtualMotionChannel *c = [st channel:ch];
         if (!c->_active) {
             return nil;
         }
         double eff = (isfinite(iv) && iv >= 0.01) ? iv : 0.01;
-        double now = [[NSProcessInfo processInfo] systemUptime];
+        double now = ps_cm_uptime_seconds_now();
         if (c->_lastSample != nil && now >= c->_lastMonoSec && (now - c->_lastMonoSec) < eff) {
             return c->_lastSample;
         }
@@ -1044,7 +1146,7 @@ static id ps_cm_pull_channel_sample(id self,
                 pt_shield_hit(PT_SHIELD_COREMOTION_SYNTH);
             }
             c->_lastSample = fresh;
-            c->_lastMonoSec = now;
+            c->_lastMonoSec = ps_cm_effective_sample_ts(fresh);
         }
         return fresh;
     }
@@ -1072,6 +1174,8 @@ static void ps_cm_start_channel_pull(id self,
         if (!nativeAvail) {
             PSVirtualMotionChannel *c = [st channel:ch];
             c->_active = YES;
+            c->_gen++;
+            [c cancelTimer];
             c->_lastSample = nil;
             c->_lastMonoSec = 0.0;
         }
@@ -1103,37 +1207,42 @@ static BOOL ps_cm_start_channel_push(id self,
         }
         if (!nativeAvail) {
             PSVirtualMotionChannel *c = [st channel:ch];
-            c->_active = YES;
+            c->_gen++;
+            [c cancelTimer];
             c->_lastSample = nil;
             c->_lastMonoSec = 0.0;
-            uint64_t gen = ++c->_gen;
-            [c cancelTimer];
-            if (handler != nil) {
-                id userHandler = [handler copy];
-                NSTimeInterval effIv = (ch == PS_CM_CH_MAG)
-                    ? (st.hasExplicitMagUpdateInterval ? st.explicitMagUpdateInterval : 0.01)
-                    : iv;
-                dispatch_source_t timer = ps_create_suspended_motion_timer(self, effIv, queue, ^(id mgr) {
-                    PSVirtualMotionState *curSt = ps_motion_state(mgr, NO);
-                    id sample = nil;
-                    if (curSt != nil) {
-                        @synchronized (curSt) {
-                            PSVirtualMotionChannel *curC = [curSt channel:ch];
-                            if (curC->_active && curC->_gen == gen) {
-                                sample = ps_make_virtual_sample_instance_with_state(objc_getClass(className), curSt);
+            if (handler == nil) {
+                c->_active = NO;
+                return YES;
+            }
+            c->_active = YES;
+            uint64_t gen = c->_gen;
+            id userHandler = [handler copy];
+            NSTimeInterval effIv = c->_hasExplicitInterval ? c->_explicitInterval : iv;
+            dispatch_source_t timer = ps_create_suspended_motion_timer(self, effIv, queue, ^(id mgr) {
+                PSVirtualMotionState *curSt = ps_motion_state(mgr, NO);
+                id sample = nil;
+                if (curSt != nil) {
+                    @synchronized (curSt) {
+                        PSVirtualMotionChannel *curC = [curSt channel:ch];
+                        if (curC->_active && curC->_gen == gen) {
+                            sample = ps_make_virtual_sample_instance_with_state(objc_getClass(className), curSt);
+                            if (sample != nil) {
+                                curC->_lastSample = sample;
+                                curC->_lastMonoSec = ps_cm_effective_sample_ts(sample);
                             }
                         }
                     }
-                    if (sample != nil) {
-                        ((void (^)(id, NSError *))userHandler)(sample, nil);
-                    }
-                });
-                if (timer != nil) {
-                    c->_timer = timer;
-                    dispatch_resume(timer);
                 }
-                return YES;
+                if (sample != nil) {
+                    ((void (^)(id, NSError *))userHandler)(sample, nil);
+                }
+            });
+            if (timer != nil) {
+                c->_timer = timer;
+                dispatch_resume(timer);
             }
+            return YES;
         }
     }
     return NO;
@@ -1203,6 +1312,36 @@ static void ps_cm_stop_channel(id self, ps_cm_channel_t ch, BOOL isDM) {
         }
         return self;
     }
+    PSVirtualPedometerPayload *pedPayload = ps_pedometer_payload(self);
+    if (pedPayload != nil) {
+        id cloned = [[object_getClass(self) alloc] init];
+        if (cloned != nil) {
+            PSVirtualPedometerPayload *cp = [[PSVirtualPedometerPayload alloc] init];
+            cp->_startDate = pedPayload->_startDate;
+            cp->_endDate = pedPayload->_endDate;
+            cp->_numberOfSteps = pedPayload->_numberOfSteps;
+            cp->_distance = pedPayload->_distance;
+            cp->_floorsAscended = pedPayload->_floorsAscended;
+            cp->_floorsDescended = pedPayload->_floorsDescended;
+            cp->_currentPace = pedPayload->_currentPace;
+            cp->_currentCadence = pedPayload->_currentCadence;
+            cp->_averageActivePace = pedPayload->_averageActivePace;
+            objc_setAssociatedObject(cloned, &kPSPedometerPayloadKey, cp, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            return cloned;
+        }
+        return self;
+    }
+    PSVirtualActivityPayload *actPayload = objc_getAssociatedObject(self, &kPSActivityPayloadKey);
+    if (actPayload != nil) {
+        id cloned = [[object_getClass(self) alloc] init];
+        if (cloned != nil) {
+            PSVirtualActivityPayload *cp = [[PSVirtualActivityPayload alloc] init];
+            cp->_startDate = actPayload->_startDate;
+            objc_setAssociatedObject(cloned, &kPSActivityPayloadKey, cp, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            return cloned;
+        }
+        return self;
+    }
     BOOL pushed = NO;
     IMP origIMP = ps_lookup_orig_imp_and_push(&s_cm_swizzle_lock, s_cm_orig_imps[PT_CM_SLOT_COPY], self, &pushed);
     if (origIMP != NULL) {
@@ -1227,6 +1366,26 @@ static void ps_cm_stop_channel(id self, ps_cm_channel_t ch, BOOL isDM) {
 }
 
 - (void) pm_ps_cm_encodeWithCoder:(NSCoder *)coder {
+    PSVirtualPedometerPayload *pedPayload = ps_pedometer_payload(self);
+    if (pedPayload != nil) {
+        if (pedPayload->_startDate != nil) [coder encodeObject:pedPayload->_startDate forKey:@"kCMPedometerDataCodingKeyStartDate"];
+        if (pedPayload->_endDate != nil) [coder encodeObject:pedPayload->_endDate forKey:@"kCMPedometerDataCodingKeyEndDate"];
+        if (pedPayload->_numberOfSteps != nil) [coder encodeObject:pedPayload->_numberOfSteps forKey:@"kCMPedometerDataCodingKeyNumberOfSteps"];
+        if (pedPayload->_distance != nil) [coder encodeObject:pedPayload->_distance forKey:@"kCMPedometerDataCodingKeyDistance"];
+        if (pedPayload->_floorsAscended != nil) [coder encodeObject:pedPayload->_floorsAscended forKey:@"kCMPedometerDataCodingKeyFloorsAscended"];
+        if (pedPayload->_floorsDescended != nil) [coder encodeObject:pedPayload->_floorsDescended forKey:@"kCMPedometerDataCodingKeyFloorsDescended"];
+        if (pedPayload->_currentPace != nil) [coder encodeObject:pedPayload->_currentPace forKey:@"kCMPedometerDataCodingKeyCurrentPace"];
+        if (pedPayload->_currentCadence != nil) [coder encodeObject:pedPayload->_currentCadence forKey:@"kCMPedometerDataCodingKeyCurrentCadence"];
+        if (pedPayload->_averageActivePace != nil) [coder encodeObject:pedPayload->_averageActivePace forKey:@"kCMPedometerDataCodingKeyAverageActivePace"];
+        return;
+    }
+    PSVirtualActivityPayload *actPayload = objc_getAssociatedObject(self, &kPSActivityPayloadKey);
+    if (actPayload != nil) {
+        if (actPayload->_startDate) [coder encodeObject:actPayload->_startDate forKey:@"kCMMotionActivityCodingKeyStartDate"];
+        [coder encodeInteger:2 forKey:@"kCMMotionActivityCodingKeyConfidence"];
+        [coder encodeBool:YES forKey:@"kCMMotionActivityCodingKeyStationary"];
+        return;
+    }
     PSVirtualAttitudePayload *attPayload = ps_attitude_payload(self, NO);
     if (attPayload != nil) {
         os_unfair_lock_lock(&attPayload->_lock);
@@ -1338,6 +1497,17 @@ static void ps_cm_stop_channel(id self, ps_cm_channel_t ch, BOOL isDM) {
                 payload->_rotationRate.x, payload->_rotationRate.y, payload->_rotationRate.z,
                 ts];
     }
+    PSVirtualPedometerPayload *pedPayload = ps_pedometer_payload(self);
+    if (pedPayload != nil) {
+        return [NSString stringWithFormat:@"<CMPedometerData %p> startDate=%@ endDate=%@ steps=%@ distance=%@",
+                self, pedPayload->_startDate, pedPayload->_endDate,
+                pedPayload->_numberOfSteps, pedPayload->_distance];
+    }
+    PSVirtualActivityPayload *actPayload = objc_getAssociatedObject(self, &kPSActivityPayloadKey);
+    if (actPayload != nil) {
+        return [NSString stringWithFormat:@"<CMMotionActivity %p> startDate=%@ stationary=1 confidence=2",
+                self, actPayload->_startDate];
+    }
     PS_CM_CALL_ORIG_0(PT_CM_SLOT_DESC, NSString *, @selector(description),
                       ([NSString stringWithFormat:@"<%@ %p>", NSStringFromClass(object_getClass(self)), self]));
 }
@@ -1400,6 +1570,31 @@ static void ps_cm_stop_channel(id self, ps_cm_channel_t ch, BOOL isDM) {
                     fabs(ad1.pressure.doubleValue - ad2.pressure.doubleValue) < 1e-4);
         }
         return NO;
+    }
+    if (ps_pedometer_payload(self) != nil || ps_pedometer_payload(other) != nil) {
+        Class pedDataCls = objc_getClass("CMPedometerData");
+        if (pedDataCls == Nil || ![self isKindOfClass:pedDataCls] || ![other isKindOfClass:pedDataCls]) return NO;
+        CMPedometerData *pd1 = (CMPedometerData *)self;
+        CMPedometerData *pd2 = (CMPedometerData *)other;
+        BOOL (^eqObj)(id, id) = ^BOOL(id a, id b) {
+            return (a == b) || (a != nil && b != nil && [a isEqual:b]);
+        };
+        return eqObj(pd1.startDate, pd2.startDate) &&
+               eqObj(pd1.endDate, pd2.endDate) &&
+               eqObj(pd1.numberOfSteps, pd2.numberOfSteps) &&
+               eqObj(pd1.distance, pd2.distance) &&
+               eqObj(pd1.floorsAscended, pd2.floorsAscended) &&
+               eqObj(pd1.floorsDescended, pd2.floorsDescended);
+    }
+    if (objc_getAssociatedObject(self, &kPSActivityPayloadKey) != nil ||
+        objc_getAssociatedObject(other, &kPSActivityPayloadKey) != nil) {
+        Class actCls = objc_getClass("CMMotionActivity");
+        if (actCls == Nil || ![self isKindOfClass:actCls] || ![other isKindOfClass:actCls]) return NO;
+        CMMotionActivity *a1 = (CMMotionActivity *)self;
+        CMMotionActivity *a2 = (CMMotionActivity *)other;
+        BOOL sameStart = (a1.startDate == a2.startDate) ||
+                         (a1.startDate != nil && [a1.startDate isEqual:a2.startDate]);
+        return sameStart && a1.stationary == a2.stationary && a1.confidence == a2.confidence;
     }
     BOOL pushed = NO;
     IMP origIMP = ps_lookup_orig_imp_and_push(&s_cm_swizzle_lock, s_cm_orig_imps[PT_CM_SLOT_ISEQUAL], self, &pushed);
@@ -1592,11 +1787,16 @@ PS_CM_PED_GETTER(pm_ps_cm_ped_data_averageActivePace, NSNumber *, PT_CM_SLOT_PED
             }
             uint64_t t = atomic_fetch_add_explicit(&s_ps_motion_tick, 1ULL, memory_order_relaxed);
             const PSCMLaunchBaseline *base = ps_cm_launch_baseline();
+            CMAttitude *att = ((CMDeviceMotion *)self).attitude;
+            CMRotationMatrix rot = (att != nil)
+                ? att.rotationMatrix
+                : ps_cm_rotmat_from_quat(base->baseQuat);
+            CMMagneticField wm = base->northWorldMag;
             CMCalibratedMagneticField synth = {
                 .field = {
-                    .x = base->worldMag.x + ps_motion_micro_jitter(t ^ 0x44ULL, 0.04),
-                    .y = base->worldMag.y + ps_motion_micro_jitter(t ^ 0x55ULL, 0.04),
-                    .z = base->worldMag.z + ps_motion_micro_jitter(t ^ 0x66ULL, 0.04)
+                    .x = rot.m11 * wm.x + rot.m21 * wm.y + rot.m31 * wm.z + ps_motion_micro_jitter(t ^ 0x44ULL, 0.04),
+                    .y = rot.m12 * wm.x + rot.m22 * wm.y + rot.m32 * wm.z + ps_motion_micro_jitter(t ^ 0x55ULL, 0.04),
+                    .z = rot.m13 * wm.x + rot.m23 * wm.y + rot.m33 * wm.z + ps_motion_micro_jitter(t ^ 0x66ULL, 0.04)
                 },
                 .accuracy = CMMagneticFieldCalibrationAccuracyHigh
             };
@@ -1636,9 +1836,12 @@ PS_CM_AVAIL_HOOK(+, BOOL, pm_ps_cm_ped_isDistanceAvailable, pt_is_bypass_enabled
 PS_CM_AVAIL_HOOK(+, BOOL, pm_ps_cm_ped_isFloorCountingAvailable, pt_is_bypass_enabled() && ps_is_iphone_device_model(), YES)
 PS_CM_AVAIL_HOOK(+, BOOL, pm_ps_cm_ped_isPaceAvailable, pt_is_bypass_enabled() && ps_is_iphone_device_model(), YES)
 PS_CM_AVAIL_HOOK(+, BOOL, pm_ps_cm_ped_isCadenceAvailable, pt_is_bypass_enabled() && ps_is_iphone_device_model(), YES)
-PS_CM_AVAIL_HOOK(+, BOOL, pm_ps_cm_ped_isPedometerEventTrackingAvailable, pt_is_bypass_enabled(), NO)
+PS_CM_AVAIL_HOOK(+, BOOL, pm_ps_cm_ped_isPedometerEventTrackingAvailable, pt_is_bypass_enabled() && ps_is_iphone_device_model(), ps_is_iphone_device_model())
 PS_CM_AVAIL_HOOK(+, CMAuthorizationStatus, pm_ps_cm_ped_authorizationStatus, pt_is_bypass_enabled(), CMAuthorizationStatusAuthorized)
-PS_CM_AVAIL_HOOK(+, BOOL, pm_ps_cm_activity_isActivityAvailable, pt_is_bypass_enabled(), NO)
+PS_CM_AVAIL_HOOK(+, BOOL, pm_ps_cm_activity_isActivityAvailable, pt_is_bypass_enabled() && ps_is_iphone_device_model(), ps_is_iphone_device_model())
+PS_CM_AVAIL_HOOK(+, CMAuthorizationStatus, pm_ps_cm_activity_authorizationStatus, pt_is_bypass_enabled(), CMAuthorizationStatusAuthorized)
+PS_CM_AVAIL_HOOK(+, CMAuthorizationStatus, pm_ps_cm_alt_authorizationStatus, pt_is_bypass_enabled(), CMAuthorizationStatusAuthorized)
+PS_CM_AVAIL_HOOK(+, CMAuthorizationStatus, pm_ps_cm_headphone_authorizationStatus, pt_is_bypass_enabled(), CMAuthorizationStatusAuthorized)
 PS_CM_AVAIL_HOOK(-, BOOL, pm_ps_cm_isAccelerometerAvailable, pt_is_bypass_enabled(), YES)
 PS_CM_AVAIL_HOOK(-, BOOL, pm_ps_cm_isGyroAvailable, pt_is_bypass_enabled(), YES)
 PS_CM_AVAIL_HOOK(-, BOOL, pm_ps_cm_isMagnetometerAvailable, pt_is_bypass_enabled(), YES)
@@ -1663,12 +1866,31 @@ static id ps_make_virtual_pedometer_data(NSDate *startDate, NSDate *endDate, NSI
         p->_distance = @((double)(steps > 0 ? steps : 0) * 0.72);
         p->_floorsAscended = @(0);
         p->_floorsDescended = @(0);
-        p->_currentPace = @(0.0);
-        p->_currentCadence = @(0.0);
-        p->_averageActivePace = @(0.0);
+        if (steps > 0) {
+            NSTimeInterval dt = [p->_endDate timeIntervalSinceDate:p->_startDate];
+            double secs = (dt > 0.1) ? dt : 1.0;
+            double cadence = (double)steps / secs;
+            double pace = (p->_distance.doubleValue > 0.01) ? (secs / p->_distance.doubleValue) : 0.0;
+            p->_currentPace = @(pace);
+            p->_currentCadence = @(cadence);
+            p->_averageActivePace = @(pace);
+        } else {
+            p->_currentPace = nil;
+            p->_currentCadence = nil;
+            p->_averageActivePace = nil;
+        }
         objc_setAssociatedObject(instance, &kPSPedometerPayloadKey, p, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
     return instance;
+}
+
+static dispatch_queue_t ps_pedometer_query_queue(void) {
+    static dispatch_queue_t q = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        q = dispatch_queue_create("com.apple.CoreMotion.pedometer.queries", DISPATCH_QUEUE_SERIAL);
+    });
+    return q;
 }
 
 - (void) pm_ps_cm_ped_queryPedometerDataFromDate:(NSDate *)start
@@ -1681,7 +1903,7 @@ static id ps_make_virtual_pedometer_data(NSDate *startDate, NSDate *endDate, NSI
             NSDate *effEnd = end ?: [NSDate date];
             CMPedometerData *sample = ps_make_virtual_pedometer_data(effStart, effEnd, 0);
             CMPedometerHandler userHandler = [handler copy];
-            dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+            dispatch_async(ps_pedometer_query_queue(), ^{
                 userHandler(sample, nil);
             });
         }
@@ -1706,7 +1928,34 @@ static id ps_make_virtual_pedometer_data(NSDate *startDate, NSDate *endDate, NSI
                 if (handler != nil) {
                     CMPedometerHandler userHandler = [handler copy];
                     NSDate *effStart = st.startDate;
-                    dispatch_source_t timer = ps_create_suspended_motion_timer(self, 2.0, nil, ^(id strongPed) {
+                    dispatch_queue_t cbQ = st.callbackQueue ?: ps_pedometer_query_queue();
+                    __weak id weakPed = self;
+                    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, cbQ);
+                    if (timer != nil) {
+                        uint64_t ns = 2000000000ULL;
+                        dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)ns), ns, ns / 5ULL);
+                        dispatch_source_set_event_handler(timer, ^{
+                            id strongPed = weakPed;
+                            if (strongPed == nil) return;
+                            PSVirtualPedometerState *cur = ps_pedometer_state(strongPed, NO);
+                            BOOL emit = NO;
+                            if (cur != nil) {
+                                @synchronized (cur) {
+                                    emit = (cur.active && cur.generation == gen);
+                                }
+                            }
+                            if (emit) {
+                                CMPedometerData *sample = ps_make_virtual_pedometer_data(effStart, [NSDate date], 0);
+                                if (sample != nil) userHandler(sample, nil);
+                            }
+                        });
+                        st.timer = timer;
+                        dispatch_resume(timer);
+                    }
+                    CMPedometerData *initial = ps_make_virtual_pedometer_data(effStart, [NSDate date], 0);
+                    dispatch_async(cbQ, ^{
+                        id strongPed = weakPed;
+                        if (strongPed == nil) return;
                         PSVirtualPedometerState *cur = ps_pedometer_state(strongPed, NO);
                         BOOL emit = NO;
                         if (cur != nil) {
@@ -1714,20 +1963,9 @@ static id ps_make_virtual_pedometer_data(NSDate *startDate, NSDate *endDate, NSI
                                 emit = (cur.active && cur.generation == gen);
                             }
                         }
-                        if (emit) {
-                            CMPedometerData *sample = ps_make_virtual_pedometer_data(effStart, [NSDate date], 0);
-                            if (sample != nil) {
-                                userHandler(sample, nil);
-                            }
+                        if (emit && initial != nil) {
+                            userHandler(initial, nil);
                         }
-                    });
-                    if (timer != nil) {
-                        st.timer = timer;
-                        dispatch_resume(timer);
-                    }
-                    CMPedometerData *initial = ps_make_virtual_pedometer_data(effStart, [NSDate date], 0);
-                    dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
-                        userHandler(initial, nil);
                     });
                 }
             }
@@ -1735,6 +1973,98 @@ static id ps_make_virtual_pedometer_data(NSDate *startDate, NSDate *endDate, NSI
         return;
     }
     [self pm_ps_cm_ped_startPedometerUpdatesFromDate:start withHandler:handler];
+}
+
+- (void) pm_ps_cm_ped_startEventUpdates:(id)handler {
+    if (pt_is_bypass_enabled() &&
+        !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+        (void)handler;
+        return;
+    }
+    [self pm_ps_cm_ped_startEventUpdates:handler];
+}
+
+- (void) pm_ps_cm_ped_stopEventUpdates {
+    if (pt_is_bypass_enabled() &&
+        !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+        return;
+    }
+    [self pm_ps_cm_ped_stopEventUpdates];
+}
+
+static id ps_make_virtual_activity(NSDate *startDate) {
+    Class cls = objc_getClass("CMMotionActivity");
+    if (cls == Nil) return nil;
+    id inst = [[cls alloc] init];
+    if (inst != nil) {
+        PSVirtualActivityPayload *p = [[PSVirtualActivityPayload alloc] init];
+        p->_startDate = startDate ?: [NSDate date];
+        objc_setAssociatedObject(inst, &kPSActivityPayloadKey, p, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return inst;
+}
+
+- (BOOL) pm_ps_cm_act_stationary {
+    return objc_getAssociatedObject(self, &kPSActivityPayloadKey) != nil ? YES : [self pm_ps_cm_act_stationary];
+}
+- (BOOL) pm_ps_cm_act_walking {
+    return objc_getAssociatedObject(self, &kPSActivityPayloadKey) != nil ? NO : [self pm_ps_cm_act_walking];
+}
+- (BOOL) pm_ps_cm_act_running {
+    return objc_getAssociatedObject(self, &kPSActivityPayloadKey) != nil ? NO : [self pm_ps_cm_act_running];
+}
+- (BOOL) pm_ps_cm_act_automotive {
+    return objc_getAssociatedObject(self, &kPSActivityPayloadKey) != nil ? NO : [self pm_ps_cm_act_automotive];
+}
+- (BOOL) pm_ps_cm_act_cycling {
+    return objc_getAssociatedObject(self, &kPSActivityPayloadKey) != nil ? NO : [self pm_ps_cm_act_cycling];
+}
+- (BOOL) pm_ps_cm_act_unknown {
+    return objc_getAssociatedObject(self, &kPSActivityPayloadKey) != nil ? NO : [self pm_ps_cm_act_unknown];
+}
+- (NSInteger) pm_ps_cm_act_confidence {
+    return objc_getAssociatedObject(self, &kPSActivityPayloadKey) != nil ? 2 : [self pm_ps_cm_act_confidence];
+}
+- (NSDate *) pm_ps_cm_act_startDate {
+    PSVirtualActivityPayload *p = objc_getAssociatedObject(self, &kPSActivityPayloadKey);
+    return p ? p->_startDate : [self pm_ps_cm_act_startDate];
+}
+
+- (void) pm_ps_cm_act_queryStarting:(NSDate *)start toDate:(NSDate *)end toQueue:(NSOperationQueue *)queue withHandler:(void (^)(NSArray *activities, NSError *error))handler {
+    if (pt_is_bypass_enabled() &&
+        !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+        if (handler != nil) {
+            id act = ps_make_virtual_activity(start ?: end ?: [NSDate date]);
+            NSArray *arr = act ? @[act] : @[];
+            void (^userH)(NSArray *, NSError *) = [handler copy];
+            NSOperationQueue *targetQ = queue ?: [NSOperationQueue mainQueue];
+            [targetQ addOperationWithBlock:^{ userH(arr, nil); }];
+        }
+        return;
+    }
+    [self pm_ps_cm_act_queryStarting:start toDate:end toQueue:queue withHandler:handler];
+}
+
+- (void) pm_ps_cm_act_startUpdatesToQueue:(NSOperationQueue *)queue withHandler:(void (^)(id activity))handler {
+    if (pt_is_bypass_enabled() &&
+        !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+        if (handler != nil) {
+            id act = ps_make_virtual_activity([NSDate date]);
+            void (^userH)(id) = [handler copy];
+            NSOperationQueue *targetQ = queue ?: [NSOperationQueue mainQueue];
+            [targetQ addOperationWithBlock:^{ if (act != nil) userH(act); }];
+        }
+        return;
+    }
+    [self pm_ps_cm_act_startUpdatesToQueue:queue withHandler:handler];
+}
+
+- (void) pm_ps_cm_act_stopUpdates {
+    if (pt_is_bypass_enabled() &&
+        !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+        return;
+    }
+    [self pm_ps_cm_act_stopUpdates];
 }
 
 - (void) pm_ps_cm_ped_stopPedometerUpdates {
@@ -1809,38 +2139,46 @@ static CMAttitudeReferenceFrame ps_cm_fallback_attitudeReferenceFrame(id self, S
     return [self pm_ps_cm_attitudeReferenceFrame];
 }
 
-- (NSTimeInterval) pm_ps_cm_magnetometerUpdateInterval {
-    if (pt_is_bypass_enabled() &&
-        !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        return ps_effective_mag_update_interval(self);
-    }
-    return [self pm_ps_cm_magnetometerUpdateInterval];
-}
-
-- (void) pm_ps_cm_setMagnetometerUpdateInterval:(NSTimeInterval)interval {
-    if (pt_is_bypass_enabled() &&
-        !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        double effective = (isfinite(interval) && interval > 0.01) ? interval : 0.01;
-        PSVirtualMotionState *st = ps_motion_state(self, YES);
-        if (st != nil) {
-            @synchronized (st) {
-                double prev = st.hasExplicitMagUpdateInterval ? st.explicitMagUpdateInterval : 0.01;
-                BOOL changed = (!st.hasExplicitMagUpdateInterval || fabs(prev - effective) > 1e-9);
-                st.hasExplicitMagUpdateInterval = YES;
-                st.explicitMagUpdateInterval = effective;
-                PSVirtualMotionChannel *magCh = [st channel:PS_CM_CH_MAG];
-                if (changed && magCh->_active && magCh->_timer != nil) {
-                    uint64_t ns = (uint64_t)(effective * (double)NSEC_PER_SEC);
-                    dispatch_source_set_timer(magCh->_timer,
-                                              dispatch_time(DISPATCH_TIME_NOW, (int64_t)ns),
-                                              ns,
-                                              ns / 5ULL);
-                }
+static void ps_cm_set_channel_interval(id self, ps_cm_channel_t ch, NSTimeInterval interval) {
+    double effective = (isfinite(interval) && interval > 0.01) ? interval : 0.01;
+    PSVirtualMotionState *st = ps_motion_state(self, YES);
+    if (st != nil) {
+        @synchronized (st) {
+            PSVirtualMotionChannel *c = [st channel:ch];
+            double prev = c->_hasExplicitInterval ? c->_explicitInterval : 0.01;
+            BOOL changed = (!c->_hasExplicitInterval || fabs(prev - effective) > 1e-9);
+            c->_hasExplicitInterval = YES;
+            c->_explicitInterval = effective;
+            if (changed && c->_active && c->_timer != nil) {
+                uint64_t ns = (uint64_t)(effective * (double)NSEC_PER_SEC);
+                dispatch_source_set_timer(c->_timer,
+                                          dispatch_time(DISPATCH_TIME_NOW, (int64_t)ns),
+                                          ns,
+                                          ns / 5ULL);
             }
         }
     }
-    [self pm_ps_cm_setMagnetometerUpdateInterval:interval];
 }
+
+#define PS_CM_INTERVAL_HOOKS(getMethod, setMethod, ch) \
+- (NSTimeInterval) getMethod { \
+    if (pt_is_bypass_enabled() && !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) { \
+        return ps_effective_channel_interval(self, (ch)); \
+    } \
+    return [self getMethod]; \
+} \
+- (void) setMethod:(NSTimeInterval)interval { \
+    if (pt_is_bypass_enabled() && !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) { \
+        ps_cm_set_channel_interval(self, (ch), interval); \
+    } \
+    [self setMethod:interval]; \
+}
+
+PS_CM_INTERVAL_HOOKS(pm_ps_cm_accelerometerUpdateInterval, pm_ps_cm_setAccelerometerUpdateInterval, PS_CM_CH_ACCEL)
+PS_CM_INTERVAL_HOOKS(pm_ps_cm_gyroUpdateInterval, pm_ps_cm_setGyroUpdateInterval, PS_CM_CH_GYRO)
+PS_CM_INTERVAL_HOOKS(pm_ps_cm_magnetometerUpdateInterval, pm_ps_cm_setMagnetometerUpdateInterval, PS_CM_CH_MAG)
+PS_CM_INTERVAL_HOOKS(pm_ps_cm_deviceMotionUpdateInterval, pm_ps_cm_setDeviceMotionUpdateInterval, PS_CM_CH_DM)
+#undef PS_CM_INTERVAL_HOOKS
 
 #define PS_CM_IS_ACTIVE_HOOK(methodName, ch) \
 - (BOOL) methodName { \
@@ -2109,7 +2447,9 @@ __attribute__((visibility("hidden"))) void ps_install_coremotion_hooks_if_loaded
             static dispatch_once_t cmDataOnce;
             dispatch_once(&cmDataOnce, ^{
                 SEL contTsSel = NSSelectorFromString(@"continuousTimestamp");
-                Class logHierarchy[] = { logCls, accelCls, gyroCls, magCls, dmCls, altDataCls };
+                Class actItemCls = objc_getClass("CMMotionActivity");
+                Class pedDataCls = objc_getClass("CMPedometerData");
+                Class logHierarchy[] = { logCls, accelCls, gyroCls, magCls, dmCls, altDataCls, actItemCls };
                 for (size_t i = 0; i < PS_ARRAY_COUNT(logHierarchy); i++) {
                     Class c = logHierarchy[i];
                     if (c == Nil) {
@@ -2178,6 +2518,9 @@ __attribute__((visibility("hidden"))) void ps_install_coremotion_hooks_if_loaded
                     { "CMDeviceMotion", PT_CM_SLOT_DM_IS_INIT, "isInitialized", "pm_ps_cm_dm_isInitialized" },
                     { "CMAltitudeData", PT_CM_SLOT_ALT_REL, "relativeAltitude", "pm_ps_cm_alt_relativeAltitude" },
                     { "CMAltitudeData", PT_CM_SLOT_ALT_PRESS, "pressure", "pm_ps_cm_alt_pressure" },
+                    { "CMPedometerData", PT_CM_SLOT_COPY, "copyWithZone:", "pm_ps_cm_copyWithZone:" },
+                    { "CMPedometerData", PT_CM_SLOT_ENCODE, "encodeWithCoder:", "pm_ps_cm_encodeWithCoder:" },
+                    { "CMPedometerData", PT_CM_SLOT_DESC, "description", "pm_ps_cm_sample_description" },
                     { "CMPedometerData", PT_CM_SLOT_PED_START_DATE, "startDate", "pm_ps_cm_ped_data_startDate" },
                     { "CMPedometerData", PT_CM_SLOT_PED_END_DATE, "endDate", "pm_ps_cm_ped_data_endDate" },
                     { "CMPedometerData", PT_CM_SLOT_PED_STEPS, "numberOfSteps", "pm_ps_cm_ped_data_numberOfSteps" },
@@ -2194,6 +2537,31 @@ __attribute__((visibility("hidden"))) void ps_install_coremotion_hooks_if_loaded
                         ps_swizzle_cm_sel_if_defined(&s_cm_orig_imps[kDataSpecs[i].slot], cls,
                                                      sel_registerName(kDataSpecs[i].origSel),
                                                      sel_registerName(kDataSpecs[i].hookSel));
+                    }
+                }
+                if (pedDataCls != Nil) {
+                    if (ps_class_defines_instance_method(pedDataCls, @selector(isEqual:))) {
+                        ps_swizzle_class_sel_storing_imp(&s_cm_swizzle_lock, &s_cm_orig_imps[PT_CM_SLOT_ISEQUAL], pedDataCls,
+                                                         @selector(isEqual:), @selector(pm_ps_cm_isEqual:));
+                    } else {
+                        Method origM = class_getInstanceMethod(pedDataCls, @selector(isEqual:));
+                        Method hookM = class_getInstanceMethod([PSSwizzleHooks class], @selector(pm_ps_cm_isEqual:));
+                        if (origM != NULL && hookM != NULL) {
+                            IMP origIMP = method_getImplementation(origM);
+                            IMP hookIMP = method_getImplementation(hookM);
+                            if (origIMP != NULL && hookIMP != NULL && origIMP != hookIMP) {
+                                os_unfair_lock_lock(&s_cm_swizzle_lock);
+                                if (s_cm_orig_imps[PT_CM_SLOT_ISEQUAL] == NULL) {
+                                    s_cm_orig_imps[PT_CM_SLOT_ISEQUAL] = CFDictionaryCreateMutable(kCFAllocatorDefault, 0, NULL, NULL);
+                                }
+                                if (s_cm_orig_imps[PT_CM_SLOT_ISEQUAL] != NULL &&
+                                    !CFDictionaryContainsKey(s_cm_orig_imps[PT_CM_SLOT_ISEQUAL], (__bridge const void *)pedDataCls)) {
+                                    CFDictionarySetValue(s_cm_orig_imps[PT_CM_SLOT_ISEQUAL], (__bridge const void *)pedDataCls, (const void *)origIMP);
+                                }
+                                os_unfair_lock_unlock(&s_cm_swizzle_lock);
+                                class_addMethod(pedDataCls, @selector(isEqual:), hookIMP, method_getTypeEncoding(origM));
+                            }
+                        }
                     }
                 }
                 atomic_store_explicit(&s_cm_data_done, true, memory_order_release);
@@ -2236,8 +2604,14 @@ __attribute__((visibility("hidden"))) void ps_install_coremotion_hooks_if_loaded
                     { "isGyroActive", "pm_ps_cm_isGyroActive" },
                     { "isMagnetometerActive", "pm_ps_cm_isMagnetometerActive" },
                     { "isDeviceMotionActive", "pm_ps_cm_isDeviceMotionActive" },
+                    { "accelerometerUpdateInterval", "pm_ps_cm_accelerometerUpdateInterval" },
+                    { "setAccelerometerUpdateInterval:", "pm_ps_cm_setAccelerometerUpdateInterval:" },
+                    { "gyroUpdateInterval", "pm_ps_cm_gyroUpdateInterval" },
+                    { "setGyroUpdateInterval:", "pm_ps_cm_setGyroUpdateInterval:" },
                     { "magnetometerUpdateInterval", "pm_ps_cm_magnetometerUpdateInterval" },
                     { "setMagnetometerUpdateInterval:", "pm_ps_cm_setMagnetometerUpdateInterval:" },
+                    { "deviceMotionUpdateInterval", "pm_ps_cm_deviceMotionUpdateInterval" },
+                    { "setDeviceMotionUpdateInterval:", "pm_ps_cm_setDeviceMotionUpdateInterval:" },
                     { "accelerometerData", "pm_ps_cm_accelerometerData" },
                     { "gyroData", "pm_ps_cm_gyroData" },
                     { "magnetometerData", "pm_ps_cm_magnetometerData" },
@@ -2265,6 +2639,7 @@ __attribute__((visibility("hidden"))) void ps_install_coremotion_hooks_if_loaded
         }
     }
     static const ps_dynamic_hook_spec_t kAltSpecs[] = {
+        PS_HOOK_SPEC_CLS("authorizationStatus", "pm_ps_cm_alt_authorizationStatus"),
         PS_HOOK_SPEC_CLS("isRelativeAltitudeAvailable", "pm_ps_cm_isRelativeAltitudeAvailable"),
         PS_HOOK_SPEC_CLS("isAbsoluteAltitudeAvailable", "pm_ps_cm_isAbsoluteAltitudeAvailable"),
         PS_HOOK_SPEC_INST("startRelativeAltitudeUpdatesToQueue:withHandler:", "pm_ps_cm_startRelativeAltitudeUpdatesToQueue:withHandler:"),
@@ -2281,14 +2656,35 @@ __attribute__((visibility("hidden"))) void ps_install_coremotion_hooks_if_loaded
         PS_HOOK_SPEC_INST("queryPedometerDataFromDate:toDate:withHandler:", "pm_ps_cm_ped_queryPedometerDataFromDate:toDate:withHandler:"),
         PS_HOOK_SPEC_INST("startPedometerUpdatesFromDate:withHandler:", "pm_ps_cm_ped_startPedometerUpdatesFromDate:withHandler:"),
         PS_HOOK_SPEC_INST("stopPedometerUpdates", "pm_ps_cm_ped_stopPedometerUpdates"),
+        PS_HOOK_SPEC_INST("startPedometerEventUpdatesWithHandler:", "pm_ps_cm_ped_startEventUpdates:"),
+        PS_HOOK_SPEC_INST("stopPedometerEventUpdates", "pm_ps_cm_ped_stopEventUpdates"),
     };
     static const ps_dynamic_hook_spec_t kActSpecs[] = {
         PS_HOOK_SPEC_CLS("isActivityAvailable", "pm_ps_cm_activity_isActivityAvailable"),
+        PS_HOOK_SPEC_CLS("authorizationStatus", "pm_ps_cm_activity_authorizationStatus"),
+        PS_HOOK_SPEC_INST("queryActivityStartingFromDate:toDate:toQueue:withHandler:", "pm_ps_cm_act_queryStarting:toDate:toQueue:withHandler:"),
+        PS_HOOK_SPEC_INST("startActivityUpdatesToQueue:withHandler:", "pm_ps_cm_act_startUpdatesToQueue:withHandler:"),
+        PS_HOOK_SPEC_INST("stopActivityUpdates", "pm_ps_cm_act_stopUpdates"),
+    };
+    static const ps_dynamic_hook_spec_t kActItemSpecs[] = {
+        PS_HOOK_SPEC_INST("stationary", "pm_ps_cm_act_stationary"),
+        PS_HOOK_SPEC_INST("walking", "pm_ps_cm_act_walking"),
+        PS_HOOK_SPEC_INST("running", "pm_ps_cm_act_running"),
+        PS_HOOK_SPEC_INST("automotive", "pm_ps_cm_act_automotive"),
+        PS_HOOK_SPEC_INST("cycling", "pm_ps_cm_act_cycling"),
+        PS_HOOK_SPEC_INST("unknown", "pm_ps_cm_act_unknown"),
+        PS_HOOK_SPEC_INST("confidence", "pm_ps_cm_act_confidence"),
+        PS_HOOK_SPEC_INST("startDate", "pm_ps_cm_act_startDate"),
+    };
+    static const ps_dynamic_hook_spec_t kHeadphoneSpecs[] = {
+        PS_HOOK_SPEC_CLS("authorizationStatus", "pm_ps_cm_headphone_authorizationStatus"),
     };
     static ps_dynamic_hook_group_t s_extraGroups[] = {
         PS_HOOK_GROUP("CMAltimeter", kAltSpecs),
         PS_HOOK_GROUP("CMPedometer", kPedSpecs),
         PS_HOOK_GROUP("CMMotionActivityManager", kActSpecs),
+        PS_HOOK_GROUP("CMMotionActivity", kActItemSpecs),
+        PS_HOOK_GROUP("CMHeadphoneMotionManager", kHeadphoneSpecs),
     };
     ps_install_dynamic_hook_groups(s_extraGroups, PS_ARRAY_COUNT(s_extraGroups));
 }

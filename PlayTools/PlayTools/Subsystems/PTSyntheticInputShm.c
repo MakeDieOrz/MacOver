@@ -11,6 +11,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <os/lock.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
@@ -31,6 +32,9 @@ extern int pt_orig_open_nocancel(const char *, int, ...) __asm("_open$NOCANCEL")
 
 static _Atomic(pt_synth_shm_v1_t *) s_synth_shm_base = NULL;
 static _Atomic bool s_synth_inited = false;
+static os_unfair_lock s_synth_path_lock = OS_UNFAIR_LOCK_INIT;
+static char s_synth_shm_path[PATH_MAX] = {0};
+static _Atomic uint64_t s_last_attach_attempt_ns = 0ULL;
 static _Atomic uint64_t s_last_consumed_seq = 0ULL;
 static _Atomic bool s_payment_guard_tripped = false;
 static _Atomic uint32_t s_guard_tripped_generation = 0U;
@@ -50,8 +54,8 @@ static bool pt_is_valid_synth_bundle_id(const char *bundle_id) {
     }
     for (size_t i = 0; i < len; i++) {
         unsigned char ch = (unsigned char)bundle_id[i];
-        bool ok = ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
-                   ch == '.' || ch == '_' || ch == '-');
+        bool ok = ((ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') || ch == '.' ||
+                   ch == '_' || ch == '-');
         if (!ok) {
             return false;
         }
@@ -77,43 +81,36 @@ static void pt_synth_init_guest_page(pt_synth_shm_v1_t *base) {
     base->guest.status_seq = 2ULL;
 }
 
-__attribute__((visibility("hidden"))) void pt_synthetic_input_shm_init(const char *bundle_id, const char *user_root) {
-    if (atomic_exchange_explicit(&s_synth_inited, true, memory_order_acq_rel)) {
-        return;
+__attribute__((visibility("hidden"))) bool pt_synthetic_input_try_attach(void) {
+    if (atomic_load_explicit(&s_synth_shm_base, memory_order_acquire) != NULL) {
+        return true;
     }
-    if (user_root == NULL || user_root[0] != '/' || !pt_is_valid_synth_bundle_id(bundle_id)) {
-        return;
-    }
-
-    char dir_path[PATH_MAX];
-    int dn = snprintf(dir_path, sizeof(dir_path), "%s/Library/Containers/app.makedie.MacOver/SyntheticInput", user_root);
-    if (dn <= 0 || (size_t)dn >= sizeof(dir_path)) {
-        return;
-    }
-
-    char shm_path[PATH_MAX];
-    int sn = snprintf(shm_path, sizeof(shm_path), "%s/%s.shm", dir_path, bundle_id);
-    if (sn <= 0 || (size_t)sn >= sizeof(shm_path)) {
-        return;
+    char shm_path[PATH_MAX] = {0};
+    os_unfair_lock_lock(&s_synth_path_lock);
+    strlcpy(shm_path, s_synth_shm_path, sizeof(shm_path));
+    os_unfair_lock_unlock(&s_synth_path_lock);
+    if (shm_path[0] != '/') {
+        return false;
     }
 
     pt_enter_internal_scope();
     bool mapped_ok = false;
     int fd = pt_orig_open_nocancel(shm_path, O_RDWR | O_NOFOLLOW | O_CLOEXEC, 0);
-    if (fd < 0 && errno == ENOENT) {
-        (void)mkdir(dir_path, 0700);
-        fd = pt_orig_open_nocancel(shm_path, O_RDWR | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
-    }
     if (fd >= 0) {
         struct stat st;
-        if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
-            (st.st_size == (off_t)PT_SYNTH_SHM_SIZE || ftruncate(fd, (off_t)PT_SYNTH_SHM_SIZE) == 0)) {
+        if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size >= (off_t)PT_SYNTH_SHM_SIZE) {
             void *mapped = mmap(NULL, PT_SYNTH_SHM_SIZE, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
             if (mapped != MAP_FAILED && mapped != NULL) {
                 pt_synth_shm_v1_t *base = (pt_synth_shm_v1_t *)mapped;
                 pt_synth_init_guest_page(base);
-                atomic_store_explicit(&s_synth_shm_base, base, memory_order_release);
-                mapped_ok = true;
+                pt_synth_shm_v1_t *expected = NULL;
+                if (atomic_compare_exchange_strong_explicit(&s_synth_shm_base, &expected, base, memory_order_release,
+                                                            memory_order_relaxed)) {
+                    mapped_ok = true;
+                } else {
+                    (void)munmap(mapped, PT_SYNTH_SHM_SIZE);
+                    mapped_ok = true;
+                }
             }
         }
         // Close immediately so FD enumeration sees zero extra file descriptors.
@@ -122,9 +119,32 @@ __attribute__((visibility("hidden"))) void pt_synthetic_input_shm_init(const cha
     pt_leave_internal_scope();
 
     if (mapped_ok) {
-        PT_DEBUG_TRACE("synthetic_input", "initialized stealth shm page=%p",
+        PT_DEBUG_TRACE("synthetic_input", "attached stealth shm page=%p",
                        (void *)atomic_load_explicit(&s_synth_shm_base, memory_order_relaxed));
     }
+    return mapped_ok;
+}
+
+__attribute__((visibility("hidden"))) void pt_synthetic_input_shm_init(const char *bundle_id, const char *user_root) {
+    if (atomic_exchange_explicit(&s_synth_inited, true, memory_order_acq_rel)) {
+        return;
+    }
+    if (user_root == NULL || user_root[0] != '/' || !pt_is_valid_synth_bundle_id(bundle_id)) {
+        return;
+    }
+
+    char shm_path[PATH_MAX];
+    int sn = snprintf(shm_path, sizeof(shm_path), "%s/Library/Containers/app.makedie.MacOver/SyntheticInput/%s.shm",
+                      user_root, bundle_id);
+    if (sn <= 0 || (size_t)sn >= sizeof(shm_path)) {
+        return;
+    }
+
+    os_unfair_lock_lock(&s_synth_path_lock);
+    strlcpy(s_synth_shm_path, shm_path, sizeof(s_synth_shm_path));
+    os_unfair_lock_unlock(&s_synth_path_lock);
+    atomic_store_explicit(&s_last_attach_attempt_ns, pt_synth_continuous_ns_now(), memory_order_relaxed);
+    (void)pt_synthetic_input_try_attach();
 }
 
 __attribute__((visibility("hidden"))) bool pt_synthetic_input_get_shm_range(uintptr_t *out_base, uintptr_t *out_size) {
@@ -204,18 +224,11 @@ __attribute__((visibility("hidden"))) bool pt_synthetic_input_poll_slot_bytes(ui
     return true;
 }
 
-__attribute__((visibility("hidden"))) bool pt_synthetic_input_poll_slot_fields(uint64_t *out_seq,
-                                                                               uint32_t *out_flags,
-                                                                               uint8_t *out_desired_mode,
-                                                                               uint8_t *out_mouse_buttons,
-                                                                               float *out_dx,
-                                                                               float *out_dy,
-                                                                               float *out_wheel,
-                                                                               float *out_cursor_x,
-                                                                               float *out_cursor_y,
-                                                                               float *out_camera_scale,
-                                                                               uint8_t *out_key_count,
-                                                                               uint16_t *out_key_codes) {
+__attribute__((visibility("hidden"))) bool
+pt_synthetic_input_poll_slot_fields(uint64_t *out_seq, uint32_t *out_flags, uint8_t *out_desired_mode,
+                                    uint8_t *out_mouse_buttons, float *out_dx, float *out_dy, float *out_wheel,
+                                    float *out_cursor_x, float *out_cursor_y, float *out_camera_scale,
+                                    uint8_t *out_key_count, uint16_t *out_key_codes) {
     pt_synth_input_slot_t slot;
     if (!pt_synthetic_input_poll_slot(&slot)) {
         return false;
@@ -267,7 +280,18 @@ __attribute__((visibility("hidden"))) uint64_t pt_synthetic_input_heartbeat_time
 __attribute__((visibility("hidden"))) bool pt_synthetic_input_is_agent_active_at_ns(uint64_t now_ns) {
     pt_synth_shm_v1_t *base = atomic_load_explicit(&s_synth_shm_base, memory_order_acquire);
     if (base == NULL) {
-        return false;
+        if (atomic_load_explicit(&s_synth_inited, memory_order_acquire)) {
+            uint64_t last_ns = atomic_load_explicit(&s_last_attach_attempt_ns, memory_order_relaxed);
+            if (now_ns >= last_ns + 1000000000ULL &&
+                atomic_compare_exchange_strong_explicit(&s_last_attach_attempt_ns, &last_ns, now_ns,
+                                                        memory_order_relaxed, memory_order_relaxed)) {
+                (void)pt_synthetic_input_try_attach();
+                base = atomic_load_explicit(&s_synth_shm_base, memory_order_acquire);
+            }
+        }
+        if (base == NULL) {
+            return false;
+        }
     }
     if (base->host.magic != PT_SYNTH_SHM_MAGIC || base->host.version != PT_SYNTH_SHM_VERSION) {
         return false;
@@ -297,9 +321,8 @@ __attribute__((visibility("hidden"))) bool pt_synthetic_input_is_agent_active(vo
     return pt_synthetic_input_is_agent_active_at_ns(pt_synth_continuous_ns_now());
 }
 
-__attribute__((visibility("hidden"))) void pt_synthetic_input_publish_status(uint8_t actual_mode,
-                                                                           bool agent_attached,
-                                                                           uint64_t last_consumed_seq) {
+__attribute__((visibility("hidden"))) void pt_synthetic_input_publish_status(uint8_t actual_mode, bool agent_attached,
+                                                                             uint64_t last_consumed_seq) {
     pt_synth_shm_v1_t *base = atomic_load_explicit(&s_synth_shm_base, memory_order_acquire);
     if (base == NULL) {
         return;
@@ -348,11 +371,12 @@ __attribute__((visibility("hidden"))) void pt_synthetic_input_trip_payment_guard
 
     atomic_thread_fence(memory_order_release);
     base->guest.status_seq = next_even;
-    PT_DEBUG_TRACE("synthetic_input", "payment guard tripped reason=%u detail=%s",
-                   reason, detail != NULL ? detail : "");
+    PT_DEBUG_TRACE("synthetic_input", "payment guard tripped reason=%u detail=%s", reason,
+                   detail != NULL ? detail : "");
 }
 
-__attribute__((visibility("hidden"))) bool pt_synthetic_input_init_with_buffer_for_testing(void *buffer, size_t length) {
+__attribute__((visibility("hidden"))) bool pt_synthetic_input_init_with_buffer_for_testing(void *buffer,
+                                                                                           size_t length) {
     if (buffer == NULL || length < PT_SYNTH_SHM_SIZE) {
         return false;
     }
@@ -369,6 +393,10 @@ __attribute__((visibility("hidden"))) bool pt_synthetic_input_init_with_buffer_f
 __attribute__((visibility("hidden"))) void pt_synthetic_input_reset_for_testing(void) {
     atomic_store_explicit(&s_synth_shm_base, NULL, memory_order_release);
     atomic_store_explicit(&s_synth_inited, false, memory_order_release);
+    os_unfair_lock_lock(&s_synth_path_lock);
+    s_synth_shm_path[0] = '\0';
+    os_unfair_lock_unlock(&s_synth_path_lock);
+    atomic_store_explicit(&s_last_attach_attempt_ns, 0ULL, memory_order_release);
     atomic_store_explicit(&s_last_consumed_seq, 0ULL, memory_order_release);
     atomic_store_explicit(&s_payment_guard_tripped, false, memory_order_release);
     atomic_store_explicit(&s_guard_tripped_generation, 0U, memory_order_release);

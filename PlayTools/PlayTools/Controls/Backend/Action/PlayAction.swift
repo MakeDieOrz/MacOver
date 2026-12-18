@@ -688,6 +688,7 @@ final class FakeMouseAction: Action, @unchecked Sendable {
     var id: Int?
     var pos: CGPoint = CGPoint()
     private let onPressWillBegin: (@Sendable () -> Void)?
+    private var isInvalidated = false
 
     public init(onPressWillBegin: (@Sendable () -> Void)? = nil) {
         self.onPressWillBegin = onPressWillBegin
@@ -696,6 +697,7 @@ final class FakeMouseAction: Action, @unchecked Sendable {
     }
 
     func buttonPressHandler(xValue: CGFloat, yValue: CGFloat) {
+        guard !isInvalidated else { return }
         onPressWillBegin?()
         if id != nil {
             Toucher.touchcam(point: pos, phase: UITouch.Phase.cancelled, tid: &id,
@@ -723,6 +725,7 @@ final class FakeMouseAction: Action, @unchecked Sendable {
     }
 
     func movementHandler(xValue: CGFloat, yValue: CGFloat) {
+        guard !isInvalidated else { return }
         pos.x = xValue
         pos.y = yValue
         Toucher.touchcam(point: pos, phase: UITouch.Phase.moved, tid: &id,
@@ -732,7 +735,10 @@ final class FakeMouseAction: Action, @unchecked Sendable {
     func invalidate() {
         ActionDispatcher.unregister(key: KeyCodeNames.fakeMouse)
         PlayInput.touchQueue.async { [weak self] in
-            guard let self = self, self.id != nil else { return }
+            guard let self = self else { return }
+            self.isInvalidated = true
+            ActionDispatcher.unregister(key: KeyCodeNames.fakeMouse)
+            guard self.id != nil else { return }
             Toucher.touchcam(point: self.pos,
                              phase: UITouch.Phase.cancelled, tid: &self.id,
                              actionName: "FakeMouse", keyName: "FakeMouse")

@@ -258,6 +258,18 @@ static CGFloat pt_measure_view_height(UIView *view,
     } \
     return [super class]; \
 } \
+- (Class)superclass { \
+    if (pt_is_bypass_enabled() && !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) { \
+        return [(SPOOF_CLASS) superclass]; \
+    } \
+    return [super superclass]; \
+} \
+- (BOOL)isMemberOfClass:(Class)aClass { \
+    if (pt_is_bypass_enabled() && !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) { \
+        return (aClass == (SPOOF_CLASS)); \
+    } \
+    return [super isMemberOfClass:aClass]; \
+} \
 - (NSString *)description { \
     if (pt_is_bypass_enabled() && !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0))) { \
         return (DESC_EXPR); \
@@ -390,10 +402,6 @@ PT_DEFINE_CLOAKED_OBJECT([UIWindow class], ([NSString stringWithFormat:@"<UIRemo
     return NO;
 }
 
-- (BOOL)canBecomeKey {
-    return NO;
-}
-
 - (BOOL)pointInside:(CGPoint)point withEvent:(UIEvent *)event {
     if (self.isHidden || !self.userInteractionEnabled || self.alpha <= 0.01) {
         return NO;
@@ -447,6 +455,7 @@ __attribute__((visibility("hidden")))
 - (void)customInputContainerDidLayout:(PTCustomInputHostContainerView *)container;
 - (void)scheduleEvaluationForBecomeFirstResponder:(UIResponder *)responder;
 - (void)scheduleEvaluationForResignFirstResponder:(UIResponder *)responder;
+- (void)scheduleEvaluationForResignFirstResponderAddress:(uintptr_t)responderAddr;
 - (void)scheduleEvaluationForReloadInputViews:(UIResponder *)responder;
 - (void)handleTextInputDidBegin:(UIResponder *)responder;
 - (void)handleTextInputDidEnd:(UIResponder *)responder;
@@ -678,15 +687,9 @@ static inline BOOL pt_is_slot_of_container(UIView *sv, PTCustomInputHostContaine
 - (CGRect)screenFrameForDock:(UIView *)dockView
                     inWindow:(UIWindow *)containerWindow
                 targetWindow:(UIWindow *)targetWindow {
-    id<UICoordinateSpace> space = containerWindow.screen.coordinateSpace;
-    if (space == nil && targetWindow != nil) {
-        space = targetWindow.screen.coordinateSpace;
-    }
-    if (space == nil) {
-        space = containerWindow ?: targetWindow;
-    }
-    if (space != nil) {
-        return [dockView convertRect:dockView.bounds toCoordinateSpace:space];
+    UIWindow *refWindow = targetWindow ?: containerWindow;
+    if (refWindow != nil) {
+        return [dockView convertRect:dockView.bounds toView:refWindow];
     }
     return dockView.frame;
 }
@@ -1215,10 +1218,15 @@ static inline BOOL pt_is_slot_of_container(UIView *sv, PTCustomInputHostContaine
 }
 
 - (void)scheduleEvaluationForResignFirstResponder:(UIResponder *)responder {
+    [self scheduleEvaluationForResignFirstResponderAddress:(uintptr_t)(__bridge const void *)responder];
+}
+
+- (void)scheduleEvaluationForResignFirstResponderAddress:(uintptr_t)responderAddr {
     if (![self hasActivePresentation]) {
         return;
     }
-    if (responder != nil && _activeResponder != nil && responder != _activeResponder) {
+    UIResponder *active = _activeResponder;
+    if (responderAddr != 0 && active != nil && responderAddr != (uintptr_t)(__bridge const void *)active) {
         return;
     }
     _transitionGeneration++;
@@ -1288,9 +1296,9 @@ static inline BOOL pt_is_slot_of_container(UIView *sv, PTCustomInputHostContaine
 - (BOOL)pm_ptkb_resignFirstResponder {
     BOOL resigned = [self pm_ptkb_resignFirstResponder];
     if (resigned && [self isKindOfClass:[UIResponder class]]) {
-        UIResponder *resp = (UIResponder *)self;
+        uintptr_t respAddr = (uintptr_t)(__bridge const void *)self;
         pt_dispatch_on_main(^{
-            [[PTCustomInputViewHost sharedHost] scheduleEvaluationForResignFirstResponder:resp];
+            [[PTCustomInputViewHost sharedHost] scheduleEvaluationForResignFirstResponderAddress:respAddr];
         });
     }
     return resigned;
@@ -1342,6 +1350,9 @@ static void ps_register_custom_input_class_overrides(Class cls) {
 }
 
 __attribute__((visibility("hidden"))) void ps_install_custom_input_view_host(void) {
+    if ([PTSafeMode isActive]) {
+        return;
+    }
     const char *disableEnv = pt_raw_getenv("PLAYTOOLS_DISABLE_CUSTOM_INPUT_HOST");
     if (disableEnv != NULL && strcmp(disableEnv, "1") == 0) {
         return;

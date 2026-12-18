@@ -116,6 +116,9 @@ void pt_register_hidden_class(const char *objc_class_name) {
     if (objc_class_name == NULL || objc_class_name[0] == '\0') {
         return;
     }
+    if (!pt_registration_allow_plugin_or_internal_caller(__builtin_return_address(0))) {
+        return;
+    }
 
     char normalized[PT_REG_MAX_STRING_LEN];
     size_t len = strlcpy(normalized, objc_class_name, sizeof(normalized));
@@ -605,6 +608,10 @@ void pt_reset_hidden_registry_for_testing(void) {
         atomic_store_explicit(&s_hidden_fds[i], -1, memory_order_relaxed);
     }
     atomic_store_explicit(&s_hidden_fd_count, 0U, memory_order_release);
+    for (size_t i = 0; i < 4U; i++) {
+        atomic_store_explicit(&s_hidden_fd_bitmap[i], 0ULL, memory_order_relaxed);
+    }
+    atomic_store_explicit(&s_hidden_fd_high_count, 0U, memory_order_release);
     atomic_store_explicit(&s_hidden_fds_inited, true, memory_order_release);
     for (size_t i = 0; i < PT_REG_MAX_HIDDEN_PORTS; i++) {
         atomic_store_explicit(&s_hidden_loopback_ports[i], 0U, memory_order_relaxed);

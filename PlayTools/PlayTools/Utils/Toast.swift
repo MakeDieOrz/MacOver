@@ -43,11 +43,13 @@ final class Toast {
         }
     }
     @MainActor static var hintView: [UIView] = []
+    @MainActor private static var hintObservers: [ObjectIdentifier: ToastObserverBox] = [:]
 
     private static let gap: CGFloat = 40
 
     @MainActor
     public static func hideHint(hint: UIView) {
+        hintObservers.removeValue(forKey: ObjectIdentifier(hint))?.remove(from: Toast.internalNotificationCenter)
         guard let id = hintView.firstIndex(of: hint) else { return }
         let viewsToShift = Array(hintView[..<id])
         let deltaY = hint.frame.size.height + gap
@@ -148,14 +150,16 @@ final class Toast {
         var life = timeout
         let center = Toast.internalNotificationCenter
         let observerBox = ToastObserverBox()
+        let hintKey = ObjectIdentifier(messageLabel)
         if let note = notification {
+            hintObservers[hintKey] = observerBox
             observerBox.token = center.addObserver(
                 forName: note,
                 object: nil,
                 queue: OperationQueue.main
             ) { [weak messageLabel] _ in
                 MainActor.assumeIsolated {
-                    observerBox.remove(from: center)
+                    hintObservers.removeValue(forKey: hintKey)?.remove(from: center)
                     if let label = messageLabel {
                         hideHint(hint: label)
                     }
@@ -168,7 +172,7 @@ final class Toast {
             let delay: DispatchTime = .now() + 0.5 + life
             DispatchQueue.main.asyncAfter(deadline: delay, qos: .background) { [weak messageLabel] in
                 MainActor.assumeIsolated {
-                    observerBox.remove(from: center)
+                    hintObservers.removeValue(forKey: hintKey)?.remove(from: center)
                     if let label = messageLabel {
                         hideHint(hint: label)
                     }

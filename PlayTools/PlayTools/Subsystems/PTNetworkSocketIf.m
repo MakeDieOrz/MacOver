@@ -13,10 +13,33 @@
 #include <ctype.h>
 #include <ifaddrs.h>
 #include <net/if.h>
+#include <net/if_dl.h>
 #include <net/if_media.h>
 #include <netinet/in.h>
+#include <netinet6/in6_var.h>
 #include <sys/ioctl.h>
 #include <time.h>
+
+#ifndef SIOCGIFEFLAGS
+#define SIOCGIFEFLAGS _IOWR('i', 142, struct ifreq)
+#endif
+#ifndef SIOCGIFXFLAGS
+#define SIOCGIFXFLAGS _IOWR('i', 206, struct ifreq)
+#endif
+#ifndef SIOCGIFTYPE
+#define SIOCGIFTYPE _IOWR('i', 159, struct ifreq)
+#endif
+#ifndef SIOCGIFINDEX
+#define SIOCGIFINDEX _IOWR('i', 32, struct ifreq)
+#endif
+#ifndef SIOCGIFDESC
+typedef struct {
+    char ifdr_name[IFNAMSIZ];
+    u_int32_t ifdr_len;
+    u_int8_t ifdr_desc[128];
+} pt_if_descreq_t;
+#define SIOCGIFDESC _IOWR('i', 144, pt_if_descreq_t)
+#endif
 
 static inline void pt_net_record_host_block(void) {
     pt_shield_hit(PT_SHIELD_INPROC_NET_RULE);
@@ -730,17 +753,61 @@ BOOL pt_network_get_or_synth_mitm_peer(int fd,
     os_unfair_lock_unlock(&s_mitm_peer_table_ctl.lock);
 
     if (synth_len == 0) {
+        os_unfair_lock_lock(&s_dns_host_cache_lock);
+        uint32_t cnt = atomic_load_explicit(&s_dns_host_cache_count, memory_order_acquire);
+        uint64_t best_ts = 0;
+        for (uint32_t i = 0; i < cnt && i < PT_NET_DNS_HOST_CACHE_SLOTS; i++) {
+            const pt_net_dns_host_entry_t *e = &s_dns_host_cache[i];
+            if (e->family != family || e->host[0] == '\0') {
+                continue;
+            }
+            if (now_ns != 0 && e->timestamp_ns > 0 && now_ns >= e->timestamp_ns &&
+                (now_ns - e->timestamp_ns) >= PT_NET_DNS_HOST_CACHE_TTL_NS) {
+                continue;
+            }
+            if (e->timestamp_ns >= best_ts) {
+                best_ts = e->timestamp_ns;
+                if (family == AF_INET6) {
+                    struct sockaddr_in6 sin6;
+                    struct in6_addr addr6;
+                    memcpy(&addr6, e->addr, sizeof(addr6));
+                    pt_sockaddr_init_v6(&sin6, &addr6, 443);
+                    memcpy(&synth, &sin6, sizeof(sin6));
+                    synth_len = (socklen_t)sizeof(sin6);
+                } else {
+                    struct sockaddr_in sin;
+                    uint32_t ip_be = 0;
+                    memcpy(&ip_be, e->addr, 4U);
+                    pt_sockaddr_init_v4(&sin, ip_be, 443);
+                    memcpy(&synth, &sin, sizeof(sin));
+                    synth_len = (socklen_t)sizeof(sin);
+                }
+            }
+        }
+        os_unfair_lock_unlock(&s_dns_host_cache_lock);
+    }
+    if (synth_len == 0) {
+        uint32_t h = (uint32_t)getpid() * 2654435761U ^ (uint32_t)(fd >= 0 ? fd : 7) * 40503U;
         if (family == AF_INET6) {
             struct sockaddr_in6 sin6;
             struct in6_addr addr6;
             memset(&addr6, 0, sizeof(addr6));
-            (void)inet_pton(AF_INET6, "2620:149:a44::10", &addr6);
+            addr6.s6_addr[0] = 0x26U;
+            addr6.s6_addr[1] = 0x06U;
+            addr6.s6_addr[2] = 0x47U;
+            addr6.s6_addr[3] = 0x00U;
+            addr6.s6_addr[12] = (uint8_t)((h >> 24U) & 0xFFU);
+            addr6.s6_addr[13] = (uint8_t)((h >> 16U) & 0xFFU);
+            addr6.s6_addr[14] = (uint8_t)((h >> 8U) & 0xFFU);
+            addr6.s6_addr[15] = (uint8_t)((h & 0xFEU) | 1U);
             pt_sockaddr_init_v6(&sin6, &addr6, 443);
             memcpy(&synth, &sin6, sizeof(sin6));
             synth_len = (socklen_t)sizeof(sin6);
         } else {
             struct sockaddr_in sin;
-            pt_sockaddr_init_v4(&sin, htonl(0x11FD900AU), 443); // 17.253.144.10
+            // Deterministic non-Apple, non-RFC1918, non-RFC5737 public unicast fallback (104.20.x.y)
+            uint32_t ip_host = (104U << 24U) | (20U << 16U) | (((h >> 8U) & 0xFFU) << 8U) | ((h & 0xFCU) | 2U);
+            pt_sockaddr_init_v4(&sin, htonl(ip_host), 443);
             memcpy(&synth, &sin, sizeof(sin));
             synth_len = (socklen_t)sizeof(sin);
         }
@@ -1941,7 +2008,10 @@ int pt_network_getsockname_with_caller(int socket,
         ? (int)pt_orig_syscall(raw_syscall_num, (uintptr_t)socket, (uintptr_t)address, (uintptr_t)address_len, 0, 0, 0, 0, 0)
         : getsockname(socket, address, address_len);
     if (ret == 0) {
-        if (cloak && (address->sa_family == AF_INET || address->sa_family == AF_INET6)) {
+        socklen_t avail_len = (*address_len < caller_cap) ? *address_len : caller_cap;
+        const socklen_t min_family_len = (socklen_t)(offsetof(struct sockaddr, sa_family) + sizeof(sa_family_t));
+        if (cloak && avail_len >= min_family_len &&
+            (address->sa_family == AF_INET || address->sa_family == AF_INET6)) {
             struct sockaddr_storage peer_ss;
             socklen_t peer_len = (socklen_t)sizeof(peer_ss);
             if (getpeername(socket, (struct sockaddr *)&peer_ss, &peer_len) == 0) {
@@ -1954,7 +2024,7 @@ int pt_network_getsockname_with_caller(int socket,
                 }
                 if (ps_is_hidden_proxy_sockaddr((const struct sockaddr *)&peer_ss, peer_len)) {
                     // Proxied app socket: synthesize non-loopback local IP instead of failing with EBADF.
-                    pt_rewrite_loopback_local_sockaddr_in_place(address, MIN(*address_len, caller_cap));
+                    pt_rewrite_loopback_local_sockaddr_in_place(address, avail_len);
                     return 0;
                 }
             }
@@ -1989,8 +2059,11 @@ int pt_network_getpeername_with_caller(int socket,
         ? (int)pt_orig_syscall(raw_syscall_num, (uintptr_t)socket, (uintptr_t)address, (uintptr_t)address_len, 0, 0, 0, 0, 0)
         : getpeername(socket, address, address_len);
     if (ret == 0) {
-        if (cloak && (address->sa_family == AF_INET || address->sa_family == AF_INET6)) {
-            socklen_t out_len = *address_len;
+        socklen_t avail_len = (*address_len < caller_cap) ? *address_len : caller_cap;
+        const socklen_t min_family_len = (socklen_t)(offsetof(struct sockaddr, sa_family) + sizeof(sa_family_t));
+        if (cloak && avail_len >= min_family_len &&
+            (address->sa_family == AF_INET || address->sa_family == AF_INET6)) {
+            socklen_t out_len = avail_len;
             if (pt_sockaddr_is_hidden_loopback_peer(address, out_len)) {
                 if (caller_cap > 0) {
                     memset(address, 0, caller_cap);
@@ -2118,17 +2191,6 @@ typedef struct {
 static os_unfair_lock s_ifaddrs_lock = OS_UNFAIR_LOCK_INIT;
 static pt_ifaddrs_head_entry_t s_ifaddrs_head_map[PT_IFADDRS_HEAD_MAP_CAP];
 
-#define PT_NET_IF_INACTIVE_CACHE_CAP 16U
-
-typedef struct {
-    char name[IFNAMSIZ];
-    BOOL inactive;
-    uint64_t ts_ns;
-} pt_net_if_inactive_cache_entry_t;
-
-static os_unfair_lock s_net_if_inactive_lock = OS_UNFAIR_LOCK_INIT;
-static pt_net_if_inactive_cache_entry_t s_net_if_inactive_cache[PT_NET_IF_INACTIVE_CACHE_CAP];
-
 static uint64_t pt_net_monotonic_ns(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC_RAW, &ts) == 0) {
@@ -2137,124 +2199,201 @@ static uint64_t pt_net_monotonic_ns(void) {
     return 0;
 }
 
-static BOOL pt_network_ifname_is_inactive(const char *name) {
+__attribute__((visibility("hidden")))
+void pt_alias_sockaddr_dl_ifname(struct sockaddr_dl *sdl, size_t max_len, const char *primary) {
+    if (sdl == NULL || primary == NULL || strcmp(primary, "en0") == 0 ||
+        max_len < offsetof(struct sockaddr_dl, sdl_data)) {
+        return;
+    }
+    size_t plen = strlen(primary);
+    size_t avail = max_len - offsetof(struct sockaddr_dl, sdl_data);
+    if (plen < 3U || (size_t)sdl->sdl_nlen != plen || plen > avail ||
+        memcmp(sdl->sdl_data, primary, plen) != 0) {
+        return;
+    }
+    if (plen > 3U) {
+        size_t tail_len = (size_t)sdl->sdl_alen + (size_t)sdl->sdl_slen;
+        if (plen + tail_len <= avail && tail_len > 0U) {
+            memmove(sdl->sdl_data + 3U, sdl->sdl_data + plen, tail_len);
+        }
+    }
+    memcpy(sdl->sdl_data, "en0", 3U);
+    sdl->sdl_nlen = 3U;
+}
+
+__attribute__((visibility("hidden")))
+void pt_mask_sockaddr_dl_mac(struct sockaddr_dl *sdl, size_t max_len) {
+    if (sdl == NULL || max_len < offsetof(struct sockaddr_dl, sdl_data)) {
+        return;
+    }
+    if (sdl->sdl_family != AF_LINK || sdl->sdl_alen != 6U) {
+        return;
+    }
+    size_t sdl_limit = ((size_t)sdl->sdl_len > 0U && (size_t)sdl->sdl_len < max_len)
+        ? (size_t)sdl->sdl_len
+        : max_len;
+    size_t mac_end = offsetof(struct sockaddr_dl, sdl_data) + (size_t)sdl->sdl_nlen + 6U;
+    if (mac_end > sdl_limit) {
+        return;
+    }
+    static const uint8_t kMaskedMac[6] = { 0x02U, 0x00U, 0x00U, 0x00U, 0x00U, 0x00U };
+    memcpy(LLADDR(sdl), kMaskedMac, 6U);
+}
+
+static BOOL pt_is_en_digits_ifname(const char *name, unsigned int *out_num) {
+    if (name == NULL || name[0] != 'e' || name[1] != 'n' || name[2] < '0' || name[2] > '9') {
+        return NO;
+    }
+    unsigned int val = 0U;
+    for (size_t i = 2U; name[i] != '\0'; i++) {
+        if (name[i] < '0' || name[i] > '9' || i >= 6U) {
+            return NO;
+        }
+        val = val * 10U + (unsigned int)(name[i] - '0');
+    }
+    if (out_num != NULL) {
+        *out_num = val;
+    }
+    return YES;
+}
+
+static os_unfair_lock s_primary_en_lock = OS_UNFAIR_LOCK_INIT;
+static char s_primary_en_cached[IFNAMSIZ] = "en0";
+static uint64_t s_primary_en_ts_ns = 0ULL;
+static BOOL s_primary_en_wired_only = NO;
+
+static void pt_compute_primary_en_ifname_unlocked(char out_name[IFNAMSIZ], BOOL *out_wired_only) {
+    int saved_errno = errno;
+    char best_name[IFNAMSIZ] = "en0";
+    unsigned int best_num = UINT_MAX;
+
+    pt_enter_internal_scope();
+    @try {
+        struct ifaddrs *iflist = NULL;
+        if (getifaddrs(&iflist) == 0 && iflist != NULL) {
+            for (struct ifaddrs *cur = iflist; cur != NULL; cur = cur->ifa_next) {
+                unsigned int idx = 0U;
+                if (cur->ifa_name == NULL || !pt_is_en_digits_ifname(cur->ifa_name, &idx)) {
+                    continue;
+                }
+                unsigned int needed = (unsigned int)(IFF_UP | IFF_RUNNING);
+                if ((cur->ifa_flags & needed) != needed || cur->ifa_addr == NULL) {
+                    continue;
+                }
+                BOOL routable = NO;
+                if (cur->ifa_addr->sa_family == AF_INET) {
+                    const struct sockaddr_in *sin = (const struct sockaddr_in *)cur->ifa_addr;
+                    uint32_t ip = ntohl(sin->sin_addr.s_addr);
+                    if (ip != 0U && (ip & 0xFFFF0000U) != 0xA9FE0000U) {
+                        routable = YES;
+                    }
+                } else if (cur->ifa_addr->sa_family == AF_INET6) {
+                    const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)cur->ifa_addr;
+                    if (!pt_ipv6_is_unroutable(&sin6->sin6_addr, YES, NO)) {
+                        routable = YES;
+                    }
+                }
+                if (!routable) {
+                    continue;
+                }
+                if (idx == 0U) {
+                    strlcpy(best_name, "en0", sizeof(best_name));
+                    break;
+                }
+                if (idx < best_num) {
+                    best_num = idx;
+                    strlcpy(best_name, cur->ifa_name, sizeof(best_name));
+                }
+            }
+            freeifaddrs(iflist);
+        }
+
+        BOOL wired_only = NO;
+#ifdef SIOCGIFFUNCTIONALTYPE
+        int sockfd = socket(AF_INET, SOCK_DGRAM, 0);
+        if (sockfd >= 0) {
+            struct ifreq ifr;
+            memset(&ifr, 0, sizeof(ifr));
+            strlcpy(ifr.ifr_name, best_name, sizeof(ifr.ifr_name));
+            if (ioctl(sockfd, SIOCGIFFUNCTIONALTYPE, &ifr) == 0 &&
+                ifr.ifr_ifru.ifru_functional_type == IFRTYPE_FUNCTIONAL_WIRED) {
+                wired_only = YES;
+            }
+            close(sockfd);
+        }
+#endif
+        if (out_wired_only != NULL) {
+            *out_wired_only = wired_only;
+        }
+    } @finally {
+        pt_leave_internal_scope();
+    }
+
+    strlcpy(out_name, best_name, IFNAMSIZ);
+    errno = saved_errno;
+}
+
+static void pt_get_primary_en_snapshot(char out_buf[IFNAMSIZ], BOOL *out_wired_only) {
+    uint64_t now_ns = pt_net_monotonic_ns();
+    os_unfair_lock_lock(&s_primary_en_lock);
+    BOOL stale = (s_primary_en_ts_ns == 0ULL ||
+                  (now_ns != 0ULL && now_ns >= s_primary_en_ts_ns &&
+                   (now_ns - s_primary_en_ts_ns) >= 2000000000ULL));
+    if (!stale) {
+        if (out_buf != NULL) strlcpy(out_buf, s_primary_en_cached, IFNAMSIZ);
+        if (out_wired_only != NULL) *out_wired_only = s_primary_en_wired_only;
+        os_unfair_lock_unlock(&s_primary_en_lock);
+        return;
+    }
+    os_unfair_lock_unlock(&s_primary_en_lock);
+
+    char fresh_name[IFNAMSIZ] = "en0";
+    BOOL fresh_wired = NO;
+    pt_compute_primary_en_ifname_unlocked(fresh_name, &fresh_wired);
+
+    os_unfair_lock_lock(&s_primary_en_lock);
+    strlcpy(s_primary_en_cached, fresh_name, sizeof(s_primary_en_cached));
+    s_primary_en_wired_only = fresh_wired;
+    s_primary_en_ts_ns = (now_ns != 0ULL) ? now_ns : 1ULL;
+    if (out_buf != NULL) strlcpy(out_buf, s_primary_en_cached, IFNAMSIZ);
+    if (out_wired_only != NULL) *out_wired_only = s_primary_en_wired_only;
+    os_unfair_lock_unlock(&s_primary_en_lock);
+}
+
+__attribute__((visibility("hidden")))
+void pt_get_primary_en_ifname(char out_buf[IFNAMSIZ]) {
+    if (out_buf == NULL) {
+        return;
+    }
+    pt_get_primary_en_snapshot(out_buf, NULL);
+}
+
+__attribute__((visibility("hidden")))
+BOOL pt_is_primary_en_ifname(const char *name) {
     if (name == NULL || name[0] == '\0') {
         return NO;
     }
-    int saved_errno = errno;
-    uint64_t now_ns = pt_net_monotonic_ns();
-    if (now_ns != 0) {
-        os_unfair_lock_lock(&s_net_if_inactive_lock);
-        for (size_t i = 0; i < PT_NET_IF_INACTIVE_CACHE_CAP; i++) {
-            if (s_net_if_inactive_cache[i].name[0] != '\0' &&
-                strcmp(s_net_if_inactive_cache[i].name, name) == 0 &&
-                now_ns >= s_net_if_inactive_cache[i].ts_ns &&
-                (now_ns - s_net_if_inactive_cache[i].ts_ns) < 1000000000ULL) {
-                BOOL cached = s_net_if_inactive_cache[i].inactive;
-                os_unfair_lock_unlock(&s_net_if_inactive_lock);
-                errno = saved_errno;
-                return cached;
-            }
-        }
-        os_unfair_lock_unlock(&s_net_if_inactive_lock);
-    }
+    char primary[IFNAMSIZ];
+    pt_get_primary_en_snapshot(primary, NULL);
+    return (strcmp(name, primary) == 0);
+}
 
-    int fd = socket(AF_INET, SOCK_DGRAM, 0);
-    if (fd < 0) {
-        errno = saved_errno;
-        return NO;
-    }
-    struct ifreq ifr;
-    memset(&ifr, 0, sizeof(ifr));
-    strlcpy(ifr.ifr_name, name, sizeof(ifr.ifr_name));
-    BOOL inactive = NO;
-    BOOL media_active = NO;
-    if (ioctl(fd, SIOCGIFFLAGS, &ifr) == 0) {
-        short needed = (short)(IFF_UP | IFF_RUNNING);
-        if ((ifr.ifr_flags & needed) != needed) {
-            inactive = YES;
-        }
-    }
-#ifdef SIOCGIFMEDIA
-    if (!inactive) {
-        struct ifmediareq ifmr;
-        memset(&ifmr, 0, sizeof(ifmr));
-        strlcpy(ifmr.ifm_name, name, sizeof(ifmr.ifm_name));
-        if (ioctl(fd, SIOCGIFMEDIA, &ifmr) == 0 && (ifmr.ifm_status & IFM_AVALID) != 0) {
-            if ((ifmr.ifm_status & IFM_ACTIVE) == 0) {
-                inactive = YES;
-            } else {
-                media_active = YES;
-            }
-        }
-    }
-#endif
-    if (!inactive && !media_active) {
-        struct ifreq aifr;
-        memset(&aifr, 0, sizeof(aifr));
-        strlcpy(aifr.ifr_name, name, sizeof(aifr.ifr_name));
-        BOOL has_routable_ip = NO;
-        if (ioctl(fd, SIOCGIFADDR, &aifr) == 0 && aifr.ifr_addr.sa_family == AF_INET) {
-            const struct sockaddr_in *sin = (const struct sockaddr_in *)&aifr.ifr_addr;
-            uint32_t ip = ntohl(sin->sin_addr.s_addr);
-            if (ip != 0U && (ip & 0xFFFF0000U) != 0xA9FE0000U) {
-                has_routable_ip = YES;
-            }
-        }
-        if (!has_routable_ip) {
-            struct ifaddrs *iflist = NULL;
-            if (getifaddrs(&iflist) == 0 && iflist != NULL) {
-                for (struct ifaddrs *cur = iflist; cur != NULL; cur = cur->ifa_next) {
-                    if (cur->ifa_name != NULL &&
-                        strcmp(cur->ifa_name, name) == 0 &&
-                        cur->ifa_addr != NULL &&
-                        cur->ifa_addr->sa_family == AF_INET6) {
-                        const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)cur->ifa_addr;
-                        if (!pt_ipv6_is_unroutable(&sin6->sin6_addr, YES, NO)) {
-                            has_routable_ip = YES;
-                            break;
-                        }
-                    }
-                }
-                freeifaddrs(iflist);
-            }
-        }
-        if (!has_routable_ip) {
-            inactive = YES;
-        }
-    }
-    close(fd);
+__attribute__((visibility("hidden")))
+BOOL pt_host_active_route_is_wired_only(void) {
+    BOOL wiredOnly = NO;
+    pt_get_primary_en_snapshot(NULL, &wiredOnly);
+    return wiredOnly;
+}
 
-    if (now_ns != 0) {
-        os_unfair_lock_lock(&s_net_if_inactive_lock);
-        size_t slot = PT_NET_IF_INACTIVE_CACHE_CAP;
-        uint64_t oldest_ts = UINT64_MAX;
-        size_t oldest_slot = 0;
-        for (size_t i = 0; i < PT_NET_IF_INACTIVE_CACHE_CAP; i++) {
-            if (s_net_if_inactive_cache[i].name[0] != '\0' &&
-                strcmp(s_net_if_inactive_cache[i].name, name) == 0) {
-                slot = i;
-                break;
-            }
-            if (s_net_if_inactive_cache[i].name[0] == '\0' && slot == PT_NET_IF_INACTIVE_CACHE_CAP) {
-                slot = i;
-            }
-            if (s_net_if_inactive_cache[i].ts_ns < oldest_ts) {
-                oldest_ts = s_net_if_inactive_cache[i].ts_ns;
-                oldest_slot = i;
-            }
-        }
-        if (slot == PT_NET_IF_INACTIVE_CACHE_CAP) {
-            slot = oldest_slot;
-        }
-        strlcpy(s_net_if_inactive_cache[slot].name, name, sizeof(s_net_if_inactive_cache[slot].name));
-        s_net_if_inactive_cache[slot].inactive = inactive;
-        s_net_if_inactive_cache[slot].ts_ns = now_ns;
-        os_unfair_lock_unlock(&s_net_if_inactive_lock);
+__attribute__((visibility("hidden")))
+BOOL pt_is_hidden_network_ifname_with_primary(const char *name, const char *primary) {
+    if (pt_is_hidden_network_ifname_prefix_cstr(name)) {
+        return YES;
     }
-
-    errno = saved_errno;
-    return inactive;
+    if (pt_is_en_digits_ifname(name, NULL)) {
+        return (primary == NULL || strcmp(name, primary) != 0);
+    }
+    return NO;
 }
 
 __attribute__((visibility("hidden")))
@@ -2262,12 +2401,8 @@ BOOL pt_is_hidden_network_ifname(const char *name) {
     if (pt_is_hidden_network_ifname_prefix_cstr(name)) {
         return YES;
     }
-    if (pt_is_secondary_en_ifname_cstr(name)) {
-        if (pt_network_ifname_is_inactive(name)) {
-            return YES;
-        }
-        // Hide active secondary wired/dock en1+ interfaces when primary en0 is active
-        return !pt_network_ifname_is_inactive("en0");
+    if (pt_is_en_digits_ifname(name, NULL)) {
+        return !pt_is_primary_en_ifname(name);
     }
     return NO;
 }
@@ -2312,14 +2447,31 @@ static int pt_getifaddrs(struct ifaddrs **ifap) {
         return 0;
     }
 
+    char primary[IFNAMSIZ];
+    pt_get_primary_en_snapshot(primary, NULL);
+    BOOL is_aliased = (strcmp(primary, "en0") != 0 && strncmp(primary, "en", 2) == 0);
+
     struct ifaddrs *orig_head = *ifap;
     struct ifaddrs *new_head = NULL;
     struct ifaddrs *tail = NULL;
     BOOL skipped_hidden = NO;
     for (struct ifaddrs *cur = orig_head; cur != NULL; cur = cur->ifa_next) {
-        if (pt_is_hidden_network_ifname(cur->ifa_name)) {
+        if (pt_is_hidden_network_ifname_with_primary(cur->ifa_name, primary)) {
             skipped_hidden = YES;
             continue;
+        }
+        if (is_aliased && cur->ifa_name != NULL && strcmp(cur->ifa_name, primary) == 0 &&
+            strlen(cur->ifa_name) >= 3U) {
+            cur->ifa_name[0] = 'e';
+            cur->ifa_name[1] = 'n';
+            cur->ifa_name[2] = '0';
+            cur->ifa_name[3] = '\0';
+        }
+        if (cur->ifa_addr != NULL && cur->ifa_addr->sa_family == AF_LINK) {
+            if (is_aliased) {
+                pt_alias_sockaddr_dl_ifname((struct sockaddr_dl *)cur->ifa_addr, (size_t)cur->ifa_addr->sa_len, primary);
+            }
+            pt_mask_sockaddr_dl_mac((struct sockaddr_dl *)cur->ifa_addr, (size_t)cur->ifa_addr->sa_len);
         }
         if (new_head == NULL) {
             new_head = cur;
@@ -2410,49 +2562,73 @@ static struct if_nameindex *pt_if_nameindex(void) {
         return orig;
     }
 
+    char primary[IFNAMSIZ];
+    pt_get_primary_en_snapshot(primary, NULL);
+    BOOL is_aliased = (strcmp(primary, "en0") != 0 && strncmp(primary, "en", 2) == 0);
+
     size_t total = 0;
-    size_t kept = 0;
-    size_t str_bytes = 0;
     for (size_t i = 0; orig[i].if_index != 0; i++) {
         total++;
+    }
+    uint8_t stack_keep[256];
+    uint8_t *keep_flags = (total <= sizeof(stack_keep)) ? stack_keep : (uint8_t *)calloc(total, 1U);
+    if (keep_flags == NULL) {
+        return orig;
+    }
+
+    size_t kept = 0;
+    size_t str_bytes = 0;
+    BOOL any_aliased = NO;
+    for (size_t i = 0; i < total; i++) {
         const char *name = orig[i].if_name;
-        if (pt_is_hidden_network_ifname(name)) {
+        if (pt_is_hidden_network_ifname_with_primary(name, primary)) {
+            keep_flags[i] = 0U;
             continue;
         }
+        keep_flags[i] = 1U;
         kept++;
-        if (name != NULL) {
+        if (is_aliased && name != NULL && strcmp(name, primary) == 0) {
+            any_aliased = YES;
+            str_bytes += 4U; // "en0"
+        } else if (name != NULL) {
             str_bytes += strlen(name) + 1U;
         }
     }
-    if (kept == total) {
+    if (kept == total && !any_aliased) {
+        if (keep_flags != stack_keep) free(keep_flags);
         return orig;
     }
 
     size_t arr_bytes = (kept + 1U) * sizeof(struct if_nameindex);
     uint8_t *block = (uint8_t *)calloc(1, arr_bytes + str_bytes);
     if (block == NULL) {
+        if (keep_flags != stack_keep) free(keep_flags);
         return orig;
     }
 
     struct if_nameindex *filtered = (struct if_nameindex *)block;
     if (!pt_record_custom_ifni(filtered)) {
         free(block);
+        if (keep_flags != stack_keep) free(keep_flags);
         return orig;
     }
 
     char *str_cur = (char *)(block + arr_bytes);
     char *str_end = (char *)(block + arr_bytes + str_bytes);
     size_t out_idx = 0;
-    for (size_t i = 0; orig[i].if_index != 0; i++) {
-        const char *name = orig[i].if_name;
-        if (pt_is_hidden_network_ifname(name)) {
+    for (size_t i = 0; i < total && out_idx < kept; i++) {
+        if (keep_flags[i] == 0U) {
             continue;
         }
+        const char *raw_name = orig[i].if_name;
+        const char *eff_name = (is_aliased && raw_name != NULL && strcmp(raw_name, primary) == 0)
+            ? "en0"
+            : raw_name;
         filtered[out_idx].if_index = orig[i].if_index;
-        if (name != NULL) {
-            size_t len = strlen(name) + 1U;
+        if (eff_name != NULL) {
+            size_t len = strlen(eff_name) + 1U;
             if ((size_t)(str_end - str_cur) >= len) {
-                memcpy(str_cur, name, len);
+                memcpy(str_cur, eff_name, len);
                 filtered[out_idx].if_name = str_cur;
                 str_cur += len;
             }
@@ -2461,6 +2637,9 @@ static struct if_nameindex *pt_if_nameindex(void) {
     }
     filtered[out_idx].if_index = 0;
     filtered[out_idx].if_name = NULL;
+    if (keep_flags != stack_keep) {
+        free(keep_flags);
+    }
 
     if_freenameindex(orig);
     return filtered;
@@ -2478,29 +2657,41 @@ static void pt_if_freenameindex(struct if_nameindex *ptr) {
 }
 
 static unsigned int pt_if_nametoindex(const char *ifname) {
-    unsigned int idx = if_nametoindex(ifname);
-    if (idx != 0 &&
-        ifname != NULL &&
-        pt_is_hidden_network_ifname(ifname) &&
+    if (ifname != NULL &&
         pt_is_bypass_enabled() &&
         !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        errno = ENXIO;
-        return 0;
+        char primary[IFNAMSIZ];
+        pt_get_primary_en_snapshot(primary, NULL);
+        BOOL is_aliased = (strcmp(primary, "en0") != 0 && strncmp(primary, "en", 2) == 0);
+        if (is_aliased && strcmp(ifname, "en0") == 0) {
+            return if_nametoindex(primary);
+        }
+        if (pt_is_hidden_network_ifname_with_primary(ifname, primary) ||
+            (is_aliased && strcmp(ifname, primary) == 0)) {
+            errno = ENXIO;
+            return 0;
+        }
     }
-    return idx;
+    return if_nametoindex(ifname);
 }
 
 static char *pt_if_indextoname(unsigned int ifindex, char *ifname) {
     char *ret = if_indextoname(ifindex, ifname);
     if (ret != NULL &&
-        pt_is_hidden_network_ifname(ret) &&
         pt_is_bypass_enabled() &&
         !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        if (ifname != NULL) {
-            ifname[0] = '\0';
+        char primary[IFNAMSIZ];
+        pt_get_primary_en_snapshot(primary, NULL);
+        if (pt_is_hidden_network_ifname_with_primary(ret, primary)) {
+            if (ifname != NULL) {
+                ifname[0] = '\0';
+            }
+            errno = ENXIO;
+            return NULL;
         }
-        errno = ENXIO;
-        return NULL;
+        if (strcmp(primary, "en0") != 0 && strcmp(ret, primary) == 0) {
+            strlcpy(ret, "en0", IFNAMSIZ);
+        }
     }
     return ret;
 }
@@ -2511,6 +2702,9 @@ static void pt_filter_ifconf_buffer(struct ifconf *ifc) {
         ifc->ifc_len <= 0) {
         return;
     }
+    char primary[IFNAMSIZ];
+    pt_get_primary_en_snapshot(primary, NULL);
+    BOOL is_aliased = (strcmp(primary, "en0") != 0 && strncmp(primary, "en", 2) == 0);
     uint8_t *base = (uint8_t *)ifc->ifc_buf;
     size_t total = (size_t)ifc->ifc_len;
     size_t read_off = 0;
@@ -2532,9 +2726,20 @@ static void pt_filter_ifconf_buffer(struct ifconf *ifc) {
         char namebuf[IFNAMSIZ + 1];
         memcpy(namebuf, ifr->ifr_name, IFNAMSIZ);
         namebuf[IFNAMSIZ] = '\0';
-        if (!pt_is_hidden_network_ifname(namebuf)) {
+        if (!pt_is_hidden_network_ifname_with_primary(namebuf, primary)) {
             if (write_off != read_off) {
                 memmove(base + write_off, base + read_off, step);
+            }
+            struct ifreq *kept = (struct ifreq *)(base + write_off);
+            if (is_aliased && strcmp(namebuf, primary) == 0) {
+                memset(kept->ifr_name, 0, IFNAMSIZ);
+                strlcpy(kept->ifr_name, "en0", IFNAMSIZ);
+            }
+            if (kept->ifr_addr.sa_family == AF_LINK) {
+                if (is_aliased) {
+                    pt_alias_sockaddr_dl_ifname((struct sockaddr_dl *)&kept->ifr_addr, step - addr_off, primary);
+                }
+                pt_mask_sockaddr_dl_mac((struct sockaddr_dl *)&kept->ifr_addr, step - addr_off);
             }
             write_off += step;
         }
@@ -2620,25 +2825,57 @@ static BOOL pt_is_ifreq_query_ioctl(unsigned long request) {
 
 __attribute__((visibility("hidden")))
 int pt_network_ioctl_with_caller(int fd, unsigned long request, uintptr_t arg, const void *caller) {
+    BOOL is_sys = ps_is_effective_system_or_playtools_caller(caller);
+    if (!is_sys && pt_is_hidden_fd(fd)) {
+        errno = EBADF;
+        return -1;
+    }
     BOOL has_arg = ((request & (IOC_IN | IOC_OUT)) != 0);
-    BOOL filter = (pt_is_bypass_enabled() &&
-                   !pt_is_effective_system_or_playtools_caller(caller));
+    BOOL filter = (pt_is_bypass_enabled() && !is_sys);
+    char primary[IFNAMSIZ];
+    BOOL is_aliased = NO;
+    BOOL rewrote_en0_to_primary = NO;
     if (filter && has_arg && arg != 0 && pt_is_valid_user_pointer((const void *)arg) &&
         pt_is_ifreq_query_ioctl(request)) {
-        const struct ifreq *ifr = (const struct ifreq *)arg;
+        pt_get_primary_en_snapshot(primary, NULL);
+        is_aliased = (strcmp(primary, "en0") != 0 && strncmp(primary, "en", 2) == 0);
+        struct ifreq *ifr = (struct ifreq *)arg;
         char namebuf[IFNAMSIZ + 1];
         memcpy(namebuf, ifr->ifr_name, IFNAMSIZ);
         namebuf[IFNAMSIZ] = '\0';
-        if (pt_is_hidden_network_ifname(namebuf)) {
+        if (is_aliased && strcmp(namebuf, "en0") == 0) {
+            memset(ifr->ifr_name, 0, IFNAMSIZ);
+            strlcpy(ifr->ifr_name, primary, IFNAMSIZ);
+            rewrote_en0_to_primary = YES;
+        } else if (pt_is_hidden_network_ifname_with_primary(namebuf, primary) ||
+                   (is_aliased && strcmp(namebuf, primary) == 0)) {
             errno = ENXIO;
             return -1;
         }
     }
     int ret = has_arg ? ioctl(fd, request, (void *)arg) : ioctl(fd, request);
+    int saved_errno = errno;
+    if (rewrote_en0_to_primary && arg != 0 && pt_is_valid_user_pointer((const void *)arg)) {
+        struct ifreq *ifr = (struct ifreq *)arg;
+        memset(ifr->ifr_name, 0, IFNAMSIZ);
+        strlcpy(ifr->ifr_name, "en0", IFNAMSIZ);
+    }
     if (ret == 0 && filter && arg != 0 && pt_is_valid_user_pointer((const void *)arg)) {
         if (request == SIOCGIFCONF) {
             pt_filter_ifconf_buffer((struct ifconf *)arg);
         }
+#ifdef SIOCGIFFUNCTIONALTYPE
+        else if (request == SIOCGIFFUNCTIONALTYPE) {
+            struct ifreq *wifr = (struct ifreq *)arg;
+            char namebuf[IFNAMSIZ + 1];
+            memcpy(namebuf, wifr->ifr_name, IFNAMSIZ);
+            namebuf[IFNAMSIZ] = '\0';
+            if ((strcmp(namebuf, "en0") == 0 || pt_is_primary_en_ifname(namebuf)) &&
+                wifr->ifr_ifru.ifru_functional_type == IFRTYPE_FUNCTIONAL_WIRED) {
+                wifr->ifr_ifru.ifru_functional_type = IFRTYPE_FUNCTIONAL_WIFI_INFRA;
+            }
+        }
+#endif
 #if defined(SIOCGIFMEDIA) || defined(SIOCGIFXMEDIA)
         else if (
 #ifdef SIOCGIFMEDIA
@@ -2655,12 +2892,16 @@ int pt_network_ioctl_with_caller(int fd, unsigned long request, uintptr_t arg, c
             char namebuf[IFNAMSIZ + 1];
             memcpy(namebuf, ifmr->ifm_name, IFNAMSIZ);
             namebuf[IFNAMSIZ] = '\0';
-            if (strcmp(namebuf, "en0") == 0 &&
-                (IFM_TYPE(ifmr->ifm_active) == IFM_ETHER || IFM_TYPE(ifmr->ifm_current) == IFM_ETHER)) {
+            if ((strcmp(namebuf, "en0") == 0 || pt_is_primary_en_ifname(namebuf)) &&
+                (IFM_TYPE(ifmr->ifm_active) != IFM_IEEE80211 || IFM_TYPE(ifmr->ifm_current) != IFM_IEEE80211)) {
                 int wifiMedia = IFM_IEEE80211 | IFM_AUTO;
-                ifmr->ifm_current = wifiMedia;
-                ifmr->ifm_active = wifiMedia;
-                ifmr->ifm_status = IFM_AVALID | IFM_ACTIVE;
+                if (IFM_TYPE(ifmr->ifm_current) != IFM_IEEE80211) {
+                    ifmr->ifm_current = wifiMedia;
+                }
+                if (IFM_TYPE(ifmr->ifm_active) != IFM_IEEE80211) {
+                    ifmr->ifm_active = wifiMedia;
+                }
+                ifmr->ifm_status = IFM_AVALID | (ifmr->ifm_status & IFM_ACTIVE);
                 if (ifmr->ifm_ulist != NULL && ifmr->ifm_count > 0 &&
                     pt_is_valid_user_pointer((const void *)ifmr->ifm_ulist)) {
                     int n = (ifmr->ifm_count < 256) ? ifmr->ifm_count : 256;
@@ -2674,6 +2915,7 @@ int pt_network_ioctl_with_caller(int fd, unsigned long request, uintptr_t arg, c
         }
 #endif
     }
+    errno = saved_errno;
     return ret;
 }
 
@@ -2857,7 +3099,18 @@ PT_INTERPOSE(pt_CFStreamCreatePairWithSocketToHost, CFStreamCreatePairWithSocket
 PT_INTERPOSE(pt_nw_endpoint_create_host, nw_endpoint_create_host)
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
+static Boolean pt_SCNetworkReachabilityGetFlags(SCNetworkReachabilityRef target,
+                                                SCNetworkReachabilityFlags *flags) {
+    Boolean ok = SCNetworkReachabilityGetFlags(target, flags);
+    if (ok && flags != NULL &&
+        pt_is_bypass_enabled() &&
+        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+        *flags &= ~(SCNetworkReachabilityFlags)kSCNetworkReachabilityFlagsIsWWAN;
+    }
+    return ok;
+}
 PT_INTERPOSE(pt_SCNetworkReachabilityCreateWithName, SCNetworkReachabilityCreateWithName)
+PT_INTERPOSE(pt_SCNetworkReachabilityGetFlags, SCNetworkReachabilityGetFlags)
 #pragma clang diagnostic pop
 PT_INTERPOSE(pt_bind, bind)
 PT_INTERPOSE(pt_connect, connect)

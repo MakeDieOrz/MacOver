@@ -7,6 +7,7 @@
 #import "PTDetectionRules.h"
 #import "PTFSInternal.h"
 #import "PTDyldInternal.h"
+#import "PTRegistration.h"
 
 __attribute__((visibility("hidden")))
 BOOL pt_is_hidden_env_key(const char *name) {
@@ -821,6 +822,21 @@ static void pt_init_info_min_os_cache(void) {
     }
 }
 
+static BOOL pt_ios_ver_exceeds_13_7(id verObj) {
+    if (![verObj isKindOfClass:[NSString class]]) {
+        return NO;
+    }
+    NSString *verStr = (NSString *)verObj;
+    if (verStr.length == 0) {
+        return NO;
+    }
+    int maj = 0, min = 0;
+    if (sscanf(verStr.UTF8String, "%d.%d", &maj, &min) < 1) {
+        return NO;
+    }
+    return (maj > 13 || (maj == 13 && min > 7));
+}
+
 static id pt_restored_min_os_for_info_dict(NSDictionary *dict) {
     id origVal = dict[@"MinimumOSVersion"];
     if (origVal == nil) {
@@ -837,13 +853,21 @@ static id pt_restored_min_os_for_info_dict(NSDictionary *dict) {
             return origVal;
         }
     }
+    BOOL c13 = pt_is_compat13_7_active();
     if (s_info_orig_min_os_ver[0] != '\0') {
-        return [NSString stringWithUTF8String:s_info_orig_min_os_ver];
+        NSString *restored = [NSString stringWithUTF8String:s_info_orig_min_os_ver];
+        if (c13 && pt_ios_ver_exceeds_13_7(restored)) {
+            return @"13.0";
+        }
+        return restored;
     }
     if ([origVal isKindOfClass:[NSString class]]) {
         NSString *s = (NSString *)origVal;
         if ([s isEqualToString:@"11"] || [s isEqualToString:@"11.0"]) {
-            return @"15.0";
+            return c13 ? @"13.0" : @"15.0";
+        }
+        if (c13 && pt_ios_ver_exceeds_13_7(s)) {
+            return @"13.0";
         }
     }
     return origVal;
@@ -911,12 +935,8 @@ static NSString *pt_sanitized_dtsdk_name(NSString *sdkStr, NSString *bid) {
         return iosSdk;
     }
     NSString *cleaned = sdkStr;
-    if ([cleaned rangeOfString:@"macosx" options:NSCaseInsensitiveSearch].location != NSNotFound) {
-        cleaned = [cleaned stringByReplacingOccurrencesOfString:@"macosx"
-                                                     withString:@"iphoneos"
-                                                        options:NSCaseInsensitiveSearch
-                                                          range:NSMakeRange(0, cleaned.length)];
-    } else if ([cleaned rangeOfString:@"maccatalyst" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+    if ([cleaned rangeOfString:@"macosx" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+        [cleaned rangeOfString:@"maccatalyst" options:NSCaseInsensitiveSearch].location != NSNotFound) {
         cleaned = iosSdk;
     }
     if ([cleaned hasSuffix:@".internal"]) {
@@ -1011,6 +1031,9 @@ static NSMutableDictionary *pt_sanitize_info_dict_core(NSDictionary *dict, BOOL 
         for (size_t i = 0; i < sizeof(kCompat13Fields) / sizeof(kCompat13Fields[0]); i++) {
             PT_INFO_SET_STR_IF_MISMATCH(kCompat13Fields[i].key, kCompat13Fields[i].val);
         }
+        if (pt_ios_ver_exceeds_13_7(dict[@"MinimumOSVersion"])) {
+            PT_INFO_SET_STR_IF_MISMATCH(@"MinimumOSVersion", @"13.7");
+        }
     } else if (isApple) {
         pt_ensure_host_kernel_info();
         const char *ovBuild = NULL;
@@ -1025,9 +1048,23 @@ static NSMutableDictionary *pt_sanitize_info_dict_core(NSDictionary *dict, BOOL 
             PT_INFO_SET_STR_IF_MISMATCH(@"DTSDKBuild", expBuild);
             PT_INFO_SET_STR_IF_MISMATCH(@"DTPlatformBuild", expBuild);
         }
+        if (pt_get_compat_version_clamp() == 0x00120300U) {
+            PT_INFO_SET_STR_IF_MISMATCH(@"DTXcode", @"1620");
+            PT_INFO_SET_STR_IF_MISMATCH(@"DTXcodeBuild", @"16C5032a");
+            PT_INFO_SET_STR_IF_MISMATCH(@"BuildMachineOSBuild", @"24D60");
+        }
     }
     NSString *targetVer = pt_compat13_framework_bundle_version(bidStr);
     PT_INFO_SET_STR_IF_MISMATCH(@"CFBundleVersion", targetVer);
+
+    id devFamily = dict[@"UIDeviceFamily"];
+    if (isApple && !pt_get_spoofed_device_is_ipad() && [devFamily isKindOfClass:[NSArray class]]) {
+        NSArray *famArr = (NSArray *)devFamily;
+        if ([famArr containsObject:@2] && ![famArr containsObject:@1]) {
+            PT_INFO_PROBED_CHANGE();
+            m[@"UIDeviceFamily"] = @[ @1, @2 ];
+        }
+    }
 
     id sup = dict[@"CFBundleSupportedPlatforms"];
     if ([sup isKindOfClass:[NSArray class]]) {
@@ -1833,6 +1870,14 @@ static CFDictionaryRef pt_sanitize_info_dict_cached_get(CFDictionaryRef rawDict,
     return (CFDictionaryRef)CFAutorelease(CFBridgingRetain(clean));
 }
 
+__attribute__((visibility("hidden"))) NSDictionary *pt_sanitize_bundle_info_dict_cached(NSDictionary *rawDict, const void *caller) {
+    if (rawDict == nil) {
+        return nil;
+    }
+    CFDictionaryRef sanitized = pt_sanitize_info_dict_cached_get((__bridge CFDictionaryRef)rawDict, caller);
+    return (sanitized != NULL) ? (__bridge NSDictionary *)sanitized : rawDict;
+}
+
 #define PT_CFBUNDLE_SCOPED_CALL(bundle, retType, varName, callExpr) \
     BOOL _pt_needs_internal_##varName = pt_cfbundle_needs_internal_scope(bundle); \
     if (_pt_needs_internal_##varName) { \
@@ -2129,6 +2174,7 @@ static CFBundleRef pt_CFBundleGetBundleWithIdentifier(CFStringRef bundleID) {
 static os_unfair_lock s_all_bundles_lock = OS_UNFAIR_LOCK_INIT;
 static CFArrayRef s_cached_all_bundles_raw = NULL;
 static CFIndex s_cached_all_bundles_raw_count = -1;
+static uint64_t s_cached_all_bundles_gen = 0;
 static CFArrayRef s_cached_all_bundles_filtered = NULL;
 static CFArrayRef s_retired_all_bundles[PT_RETIRED_ALL_BUNDLES_SLOTS] = {0};
 static size_t s_retired_all_bundles_idx = 0;
@@ -2140,10 +2186,12 @@ static CFArrayRef pt_CFBundleGetAllBundles(void) {
         return raw;
     }
     CFIndex rawCount = CFArrayGetCount(raw);
+    uint64_t gen = pt_hidden_registry_generation();
     os_unfair_lock_lock(&s_all_bundles_lock);
     if (s_cached_all_bundles_filtered != NULL &&
         s_cached_all_bundles_raw == raw &&
-        s_cached_all_bundles_raw_count == rawCount) {
+        s_cached_all_bundles_raw_count == rawCount &&
+        s_cached_all_bundles_gen == gen) {
         CFArrayRef res = s_cached_all_bundles_filtered;
         os_unfair_lock_unlock(&s_all_bundles_lock);
         return res;
@@ -2165,18 +2213,21 @@ static CFArrayRef pt_CFBundleGetAllBundles(void) {
     if (immutable == NULL) {
         return raw;
     }
+    CFArrayRef old_retired = NULL;
     os_unfair_lock_lock(&s_all_bundles_lock);
     if (s_cached_all_bundles_filtered != NULL) {
-        if (s_retired_all_bundles[s_retired_all_bundles_idx] != NULL) {
-            CFRelease(s_retired_all_bundles[s_retired_all_bundles_idx]);
-        }
+        old_retired = s_retired_all_bundles[s_retired_all_bundles_idx];
         s_retired_all_bundles[s_retired_all_bundles_idx] = s_cached_all_bundles_filtered;
         s_retired_all_bundles_idx = (s_retired_all_bundles_idx + 1U) % PT_RETIRED_ALL_BUNDLES_SLOTS;
     }
     s_cached_all_bundles_filtered = immutable;
     s_cached_all_bundles_raw = raw;
     s_cached_all_bundles_raw_count = rawCount;
+    s_cached_all_bundles_gen = gen;
     os_unfair_lock_unlock(&s_all_bundles_lock);
+    if (old_retired != NULL) {
+        CFRelease(old_retired);
+    }
     return immutable;
 }
 
@@ -2261,7 +2312,21 @@ static BOOL pt_hide_x86_arch_pred(CFTypeRef item, const void *ctx) {
 }
 
 static CFArrayRef pt_filter_executable_architectures_array(CFArrayRef CF_CONSUMED archs) CF_RETURNS_RETAINED {
-    return pt_filter_cfarray_lazy(kCFAllocatorDefault, archs, pt_hide_x86_arch_pred, NULL);
+    CFIndex origCount = (archs != NULL) ? CFArrayGetCount(archs) : 0;
+    CFArrayRef filtered = pt_filter_cfarray_lazy(kCFAllocatorDefault, archs, pt_hide_x86_arch_pred, NULL);
+    if (origCount > 0 && filtered != NULL && CFArrayGetCount(filtered) == 0) {
+        CFRelease(filtered);
+        int32_t arm64 = 0x0100000c;
+        CFNumberRef num = CFNumberCreate(kCFAllocatorDefault, kCFNumberSInt32Type, &arm64);
+        if (num != NULL) {
+            const void *vals[1] = { num };
+            CFArrayRef fallback = CFArrayCreate(kCFAllocatorDefault, vals, 1, &kCFTypeArrayCallBacks);
+            CFRelease(num);
+            return fallback;
+        }
+        return NULL;
+    }
+    return filtered;
 }
 
 static CFArrayRef pt_CFBundleCopyExecutableArchitectures(CFBundleRef bundle) CF_RETURNS_RETAINED {

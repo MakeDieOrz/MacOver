@@ -34,7 +34,12 @@ __attribute__((visibility("hidden"))) BOOL pt_build_sanitized_mach_header_copy(c
 __attribute__((visibility("hidden"))) BOOL pt_is_hidden_vm_region_range(uintptr_t addr, uintptr_t size);
 __attribute__((visibility("hidden"))) void pt_register_swizzled_imp(const void *hook_imp, const void *orig_imp);
 __attribute__((visibility("hidden"))) void pt_register_swizzled_method_backup(Method orig_method, Method backup_method, IMP hook_imp, IMP orig_imp);
+__attribute__((visibility("hidden"))) void pt_register_swizzled_method_backup_with_slot(Method orig_method, Method backup_method, IMP hook_imp, IMP orig_imp, IMP *orig_slot_ptr);
 __attribute__((visibility("hidden"))) void pt_sanitize_main_image_header_early(void);
+__attribute__((visibility("hidden"))) void pt_try_sanitize_mach_header_page0_in_place(const struct mach_header *mh);
+__attribute__((visibility("hidden"))) void pt_dyld_sanitize_dlopen_handle_header_if_needed(void *handle);
+__attribute__((visibility("hidden"))) const struct mach_header *pt_dyld_get_raw_dlopen_image_header(void *handle);
+__attribute__((visibility("hidden"))) uint32_t pt_packed_effective_ios_version(void);
 __attribute__((visibility("hidden"))) void pt_register_hidden_swizzle_selector(SEL sel);
 __attribute__((visibility("hidden"))) BOOL pt_is_address_in_playtools(const void *addr);
 __attribute__((visibility("hidden"))) void pt_init_nonlazy_got_cloaking(void);
@@ -65,6 +70,8 @@ __attribute__((visibility("hidden"))) BOOL pt_is_macos_only_framework_path(const
 
 __attribute__((visibility("hidden"))) BOOL pt_is_hidden_post13_7_class(Class cls);
 __attribute__((visibility("hidden"))) BOOL pt_is_class_in_hidden_image(Class cls);
+__attribute__((visibility("hidden"))) BOOL pt_is_address_in_hidden_dyld_image(const void *addr);
+__attribute__((visibility("hidden"))) const char *pt_ios_shared_cache_base_path(void);
 __attribute__((visibility("hidden"))) BOOL pt_should_hide_resolved_objc_class(const char *name, Class cls);
 __attribute__((visibility("hidden"))) const char *pt_dyld_sanitize_or_hide_image_path(const char *path);
 

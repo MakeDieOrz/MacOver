@@ -100,6 +100,7 @@ public final class PTSyntheticInput: @unchecked Sendable {
 
     func start() {
         #if targetEnvironment(macCatalyst)
+        guard !PlaySettings.shared.strictEmulationMode else { return }
         stateLock.withLock {
             guard !started else { return }
             started = true
@@ -187,12 +188,17 @@ public final class PTSyntheticInput: @unchecked Sendable {
         let desiredModeRaw = slotBytes[20]
         let mouseButtons = slotBytes[21]
         let keyCount = slotBytes[22]
-        let dx = slotBytes.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 24, as: Float.self) }
-        let dy = slotBytes.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 28, as: Float.self) }
-        let wheel = slotBytes.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 32, as: Float.self) }
-        let cursorX = slotBytes.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 36, as: Float.self) }
-        let cursorY = slotBytes.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 40, as: Float.self) }
-        let cameraScale = slotBytes.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 44, as: Float.self) }
+        let rawDx = slotBytes.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 24, as: Float.self) }
+        let rawDy = slotBytes.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 28, as: Float.self) }
+        let rawWheel = slotBytes.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 32, as: Float.self) }
+        let rawCursorX = slotBytes.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 36, as: Float.self) }
+        let rawCursorY = slotBytes.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 40, as: Float.self) }
+        let rawCameraScale = slotBytes.withUnsafeBytes { $0.loadUnaligned(fromByteOffset: 44, as: Float.self) }
+        let dx: Float = rawDx.isFinite ? rawDx : 0
+        let dy: Float = rawDy.isFinite ? rawDy : 0
+        let wheel: Float = rawWheel.isFinite ? rawWheel : 0
+        let cursorPosValid = (flags & Self.flagHasCursorPos) != 0 && rawCursorX.isFinite && rawCursorY.isFinite
+        let cameraScale: Float = (rawCameraScale.isFinite && rawCameraScale > 0) ? rawCameraScale : 1
         newKeysBuffer.removeAll(keepingCapacity: true)
         let clampedCount = min(Int(keyCount), Self.maxKeysPerSlice)
         slotBytes.withUnsafeBytes { raw in
@@ -224,9 +230,9 @@ public final class PTSyntheticInput: @unchecked Sendable {
             let prevCursor = virtualCursorPoint
             attached = true
             consumedSeq = seq
-            if (flags & Self.flagHasCursorPos) != 0 {
-                let clampedX = min(max(Double(cursorX), 0.0), 1.0)
-                let clampedY = min(max(Double(cursorY), 0.0), 1.0)
+            if cursorPosValid {
+                let clampedX = min(max(Double(rawCursorX), 0.0), 1.0)
+                let clampedY = min(max(Double(rawCursorY), 0.0), 1.0)
                 virtualCursorPoint = CGPoint(x: clampedX * Double(screen.width), y: clampedY * Double(screen.height))
             } else if desiredMode != .arbitraryClick {
                 virtualCursorPoint = nil
@@ -272,7 +278,7 @@ public final class PTSyntheticInput: @unchecked Sendable {
             current: mouseButtons
         )
 
-        if (flags & Self.flagHasCursorPos) != 0,
+        if cursorPosValid,
            (mouseButtons & ((1 << 0) | (1 << 1))) != 0,
            let prevPt = previousCursorPoint,
            let curPt = updatedCursorPoint,

@@ -37,9 +37,10 @@ static void ps_swizzle_method_impl(Class cls, SEL origSelector, SEL newSelector,
     class_replaceMethod(targetCls, newSelector, origIMP, origTypes);
     pt_register_hidden_swizzle_selector(newSelector);
 
+    const char *methodTypes = (origTypes != NULL) ? origTypes : swizzledTypes;
     IMP actualOrig = origIMP;
-    if (!class_addMethod(targetCls, origSelector, hookIMP, swizzledTypes)) {
-        IMP prevIMP = class_replaceMethod(targetCls, origSelector, hookIMP, swizzledTypes);
+    if (!class_addMethod(targetCls, origSelector, hookIMP, methodTypes)) {
+        IMP prevIMP = class_replaceMethod(targetCls, origSelector, hookIMP, methodTypes);
         if (pt_is_msg_forward_imp(prevIMP)) {
             class_replaceMethod(targetCls, origSelector, prevIMP, origTypes);
             return;
@@ -145,11 +146,12 @@ __attribute__((visibility("hidden"))) void ps_replace_imp_with_backup(Class cls,
         if (backupSel != NULL) {
             class_replaceMethod(targetCls, backupSel, actualOrig, types);
             pt_register_hidden_swizzle_selector(backupSel);
-            pt_register_swizzled_method_backup(
+            pt_register_swizzled_method_backup_with_slot(
                 class_getInstanceMethod(targetCls, origSel),
                 class_getInstanceMethod(targetCls, backupSel),
                 hookIMP,
-                actualOrig
+                actualOrig,
+                outOrigIMP
             );
         }
     }
@@ -239,7 +241,7 @@ static inline void ps_invalidate_imp_inline_cache(ps_imp_inline_cache_t *cache) 
     uint32_t curSeq = atomic_load_explicit(&cache->seq, memory_order_relaxed);
     uint32_t oddSeq = (curSeq + 1U) | 1U;
     atomic_store_explicit(&cache->seq, oddSeq, memory_order_release);
-    atomic_thread_fence(memory_order_release);
+    atomic_thread_fence(memory_order_seq_cst);
     atomic_store_explicit(&cache->count, 0U, memory_order_relaxed);
     atomic_thread_fence(memory_order_release);
     atomic_store_explicit(&cache->seq, oddSeq + 1U, memory_order_release);
@@ -354,7 +356,7 @@ __attribute__((visibility("hidden"))) IMP ps_lookup_orig_imp_cached_and_push(os_
             uint32_t curSeq = atomic_load_explicit(&cache->seq, memory_order_relaxed);
             uint32_t oddSeq = (curSeq + 1U) | 1U;
             atomic_store_explicit(&cache->seq, oddSeq, memory_order_release);
-            atomic_thread_fence(memory_order_release);
+            atomic_thread_fence(memory_order_seq_cst);
             atomic_store_explicit(&cache->slots[curCount].key_cls, startClsVal, memory_order_relaxed);
             atomic_store_explicit(&cache->slots[curCount].matched_cls,
                                   (uintptr_t)(__bridge const void *)matchedCls, memory_order_relaxed);
@@ -406,6 +408,7 @@ __attribute__((visibility("hidden"))) void ps_replace_class_sel_storing_imp_cach
     }
     const char *types = method_getTypeEncoding(origMethod);
     IMP registeredOrigIMP = NULL;
+    IMP provisionalOrig = NULL;
     os_unfair_lock_lock(lock);
     if (*dictPtr == NULL) {
         *dictPtr = CFDictionaryCreateMutable(kCFAllocatorDefault, 0, NULL, NULL);
@@ -416,12 +419,30 @@ __attribute__((visibility("hidden"))) void ps_replace_class_sel_storing_imp_cach
         if (currentIMP != NULL && currentIMP != hookIMP && !pt_is_msg_forward_imp(currentIMP)) {
             CFDictionarySetValue(*dictPtr, (__bridge const void *)ownerCls, (const void *)currentIMP);
             ps_invalidate_imp_inline_cache(cache);
-            class_replaceMethod(ownerCls, origSel, hookIMP, types);
-            registeredOrigIMP = currentIMP;
-            ps_invalidate_imp_inline_cache(cache);
+            provisionalOrig = currentIMP;
         }
     }
     os_unfair_lock_unlock(lock);
+    if (provisionalOrig != NULL) {
+        IMP prev = class_replaceMethod(ownerCls, origSel, hookIMP, types);
+        if (pt_is_msg_forward_imp(prev)) {
+            class_replaceMethod(ownerCls, origSel, prev, types);
+            os_unfair_lock_lock(lock);
+            if (*dictPtr != NULL) {
+                CFDictionaryRemoveValue(*dictPtr, (__bridge const void *)ownerCls);
+            }
+            ps_invalidate_imp_inline_cache(cache);
+            os_unfair_lock_unlock(lock);
+            return;
+        }
+        registeredOrigIMP = (prev != NULL && prev != hookIMP) ? prev : provisionalOrig;
+        os_unfair_lock_lock(lock);
+        if (*dictPtr != NULL && registeredOrigIMP != provisionalOrig) {
+            CFDictionarySetValue(*dictPtr, (__bridge const void *)ownerCls, (const void *)registeredOrigIMP);
+        }
+        ps_invalidate_imp_inline_cache(cache);
+        os_unfair_lock_unlock(lock);
+    }
     if (registeredOrigIMP != NULL) {
         pt_register_swizzled_imp((const void *)hookIMP, (const void *)registeredOrigIMP);
     }
@@ -490,9 +511,9 @@ __attribute__((visibility("hidden"))) BOOL ps_class_defines_instance_method(Clas
     ps_install_network_blocker_hooks();
     pt_install_frame_rate_hooks_if_loaded();
     ps_install_custom_input_view_host();
-    ps_install_game_controller_hooks_if_loaded();
     BOOL safeMode = [PTSafeMode isActive];
     if (!safeMode) {
+        ps_install_game_controller_hooks_if_loaded();
         ps_install_bridged_scene_hooks();
         ps_install_framework_compat_hooks_if_loaded();
         pt_compat_mark_hooks_ready();

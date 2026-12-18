@@ -44,12 +44,12 @@ extern __attribute__((visibility("hidden"))) _Atomic int s_data_map_state;
 extern __attribute__((visibility("hidden"))) os_unfair_lock s_container_map_lock;
 extern __attribute__((visibility("hidden"))) bool s_app_info_plist_in_contents;
 extern __attribute__((visibility("hidden"))) char s_real_group_containers_root[PATH_MAX];
-extern __attribute__((visibility("hidden"))) size_t s_real_group_containers_root_len;
+extern __attribute__((visibility("hidden"))) _Atomic size_t s_real_group_containers_root_len;
 extern __attribute__((visibility("hidden"))) _Atomic bool s_group_map_nonempty;
 extern __attribute__((visibility("hidden"))) os_unfair_lock s_group_map_lock;
 extern __attribute__((visibility("hidden"))) pt_group_container_entry_t s_group_map[PT_MAX_GROUP_CONTAINERS];
 extern __attribute__((visibility("hidden"))) size_t s_group_map_count;
-extern __attribute__((visibility("hidden"))) BOOL s_group_root_scanned;
+extern __attribute__((visibility("hidden"))) _Atomic bool s_group_root_scanned;
 
 static inline const char *pt_join_path_fast(char *buf,
                                             size_t bufsize,
@@ -83,6 +83,7 @@ __attribute__((visibility("hidden"))) BOOL pt_ensure_data_container_map(void);
 __attribute__((visibility("hidden"))) void pt_format_deterministic_uuid(const char *input, uint64_t seed1, uint64_t seed2, char out_uuid[40]);
 __attribute__((visibility("hidden"))) const char *pt_register_and_virtualize_group_container(const char *real_group_path, char *buf, size_t bufsize, BOOL use_private_prefix);
 __attribute__((visibility("hidden"))) const char *pt_get_virtual_home_cstr(void);
+__attribute__((visibility("hidden"))) const char *pt_get_virtual_private_home_cstr(void);
 __attribute__((visibility("hidden"))) const char *pt_get_virtual_tmpdir_cstr(void);
 __attribute__((visibility("hidden"))) BOOL pt_is_virtual_container_ancestor_dir(const char *path);
 __attribute__((visibility("hidden"))) const char *pt_virtualize_path_for_app(const char *path, char *buf, size_t bufsize, BOOL use_private_prefix);
@@ -99,6 +100,7 @@ __attribute__((visibility("hidden"))) void pt_invalidate_cached_cwd(void);
 __attribute__((visibility("hidden"))) void pt_set_tls_per_thread_cwd(BOOL active);
 __attribute__((visibility("hidden"))) BOOL pt_has_tls_per_thread_cwd(void);
 __attribute__((visibility("hidden"))) void pt_fs_notify_dir_fd_changed(int fd);
+__attribute__((visibility("hidden"))) void pt_attr_invalidate_dir_fd(int fd);
 __attribute__((visibility("hidden"))) BOOL pt_get_cached_cwd(char *out_buf, size_t out_cap);
 __attribute__((visibility("hidden"))) BOOL pt_fs_is_cached_nonsensitive_ino(dev_t dev, ino_t ino);
 __attribute__((visibility("hidden"))) void pt_fs_record_nonsensitive_ino(dev_t dev, ino_t ino, uint64_t expected_gen);
@@ -107,6 +109,7 @@ __attribute__((visibility("hidden"))) pt_fs_path_disposition_t pt_prepare_fs_pat
 __attribute__((visibility("hidden"))) pt_fs_path_disposition_t pt_prepare_fs_path_at_cached_caller_ex(int dirfd, const char *raw_path, const void *caller, char *vbuf, size_t vbuf_size, const char **out_path, int *inout_is_sys_caller, BOOL for_readonly, BOOL skip_safe_dir_fastpath, BOOL *out_container_parent_safe);
 __attribute__((visibility("hidden"))) BOOL pt_prepare_fs_path_for_modify(int dirfd, const char *raw_path, const void *caller, char *vbuf, size_t vbuf_size, const char **out_path, int ancestor_errno);
 __attribute__((visibility("hidden"))) int pt_stat_virtual_ancestor(const char *virtual_path, struct stat *buf, const void *caller);
+__attribute__((visibility("hidden"))) void pt_virtual_ancestor_meta(const char *virtual_path, uint64_t *out_ino, uid_t *out_uid, gid_t *out_gid, uint32_t *out_entry_count);
 __attribute__((visibility("hidden"))) void pt_disable_app_backups_for_safe_mode(void);
 __attribute__((visibility("hidden"))) BOOL pt_has_backup_mobileprovision(void);
 __attribute__((visibility("hidden"))) const char *pt_copy_virtual_mobileprovision_path(char *buf, size_t bufsize);
@@ -117,6 +120,8 @@ __attribute__((visibility("hidden"))) BOOL pt_is_active_app_backup_file_path(con
 __attribute__((visibility("hidden"))) const char *pt_virtualize_app_backup_path(const char *p, char *buf, size_t bufsize, BOOL use_private_prefix);
 __attribute__((visibility("hidden"))) BOOL pt_is_synth_system_version_path(const char *p);
 __attribute__((visibility("hidden"))) BOOL pt_is_synth_system_version_stat(dev_t dev, ino_t ino);
+__attribute__((visibility("hidden"))) BOOL pt_is_host_dsc_file_path(const char *p, const char **out_suffix);
+__attribute__((visibility("hidden"))) BOOL pt_is_internal_redirect_path(const char *p);
 __attribute__((visibility("hidden"))) void pt_normalize_synth_sysver_stat(struct stat *buf);
 __attribute__((visibility("hidden"))) BOOL pt_is_sensitive_host_fd_path(const char *path, const void *caller);
 __attribute__((visibility("hidden"))) BOOL pt_is_hidden_normalized_path_cached_caller(const char *norm, const void *caller, int *inout_is_sys_caller);
@@ -295,6 +300,8 @@ static inline BOOL pt_is_macos_data_root_symlink_name(const char *d_name) {
             strcasecmp(d_name, "Pictures") == 0);
 }
 
+__attribute__((visibility("hidden"))) uid_t pt_map_spoofed_uid(uid_t raw_uid);
+
 static inline void pt_sanitize_stat_buf_cached(struct stat *buf, const void *caller, int is_sys_caller) {
     if (buf == NULL || !pt_is_bypass_enabled()) {
         return;
@@ -303,6 +310,7 @@ static inline void pt_sanitize_stat_buf_cached(struct stat *buf, const void *cal
         ? (is_sys_caller != 0)
         : pt_is_effective_system_or_playtools_caller(caller);
     if (!is_sys) {
+        buf->st_uid = pt_map_spoofed_uid(buf->st_uid);
         if (buf->st_gid == 20) {
             buf->st_gid = 501;
         }
@@ -368,7 +376,7 @@ __attribute__((visibility("hidden"))) int pt_fs_statfs_with_caller(const char *p
 __attribute__((visibility("hidden"))) int pt_fs_statfs_with_caller_ex(const char *path, struct statfs *buf, int (*ext_statfs_fn)(const char *, struct statfs *, int), int ext_flags, const void *caller);
 __attribute__((visibility("hidden"))) int pt_fs_fstatfs_with_caller(int fd, struct statfs *buf, const void *caller);
 __attribute__((visibility("hidden"))) int pt_fs_getfsstat_with_caller(struct statfs *buf, int bufsize, int mode, const void *caller);
-__attribute__((visibility("hidden"))) int pt_fs_prepare_statfs_path_with_caller(const char *path, const void *caller, char *vbuf, size_t vbuf_size, const char **out_resolved);
+__attribute__((visibility("hidden"))) int pt_fs_prepare_statfs_path_with_caller(const char *path, const void *caller, char *vbuf, size_t vbuf_size, const char **out_resolved, BOOL *out_is_synth_sysver);
 __attribute__((visibility("hidden"))) void pt_fs_sanitize_legacy_statfs_strings(char *mnton, size_t mnton_cap, char *mntfrom, size_t mntfrom_cap, const void *caller);
 __attribute__((visibility("hidden"))) BOOL pt_fs_legacy_statfs_entry_is_hidden(const char *mnton, const char *mntfrom, const void *caller);
 __attribute__((visibility("hidden"))) ssize_t pt_fs_getdirentries_syscall_with_caller(int fd, void *buf, size_t bufsize, long *basep, const void *caller);

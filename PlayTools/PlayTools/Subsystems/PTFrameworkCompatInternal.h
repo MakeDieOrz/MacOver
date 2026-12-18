@@ -27,6 +27,7 @@ __attribute__((visibility("hidden")))
 @interface PTCompatProxyBase : NSObject
 + (const char *)pt_compatTargetClassName;
 + (BOOL)pt_compatReturnsFallbackVoidSignature;
++ (NSError *)pt_compatFallbackError;
 @end
 
 __attribute__((visibility("hidden"))) void pt_compat_async_err(void (^completion)(NSError *error), NSError *error);
@@ -40,6 +41,7 @@ __attribute__((visibility("hidden"))) void pt_compat_async_int_err(void (^comple
                                                                    NSError *error);
 __attribute__((visibility("hidden"))) void pt_compat_async_main_bool(void (^completion)(BOOL ok), BOOL ok);
 __attribute__((visibility("hidden"))) const char *pt_compat_get_block_signature(id blockObj);
+__attribute__((visibility("hidden"))) void pt_compat_invoke_block_with_error(id blockObj, NSError *error);
 
 __attribute__((visibility("hidden"))) void ps_install_cloudkit_coredata_compat_if_loaded(void);
 __attribute__((visibility("hidden"))) void ps_install_services_compat_if_loaded(void);

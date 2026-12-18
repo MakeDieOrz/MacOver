@@ -107,6 +107,40 @@ static void pt_harvest_and_scrub_automation_env_early(void) {
     pt_secure_zero_env_bytes(bridge_dir_buf, sizeof(bridge_dir_buf));
 }
 
+static void pt_scrub_launch_control_env_early(void) {
+    static const char *const kLaunchControlKeys[] = {
+        "PLAYTOOLS_SAFE_MODE",
+        "PLAYTOOLS_DEBUG_LOG",
+        "DISABLE_PLAYSHADOW_BYPASS",
+    };
+    const size_t key_count = sizeof(kLaunchControlKeys) / sizeof(kLaunchControlKeys[0]);
+    char *raw_entries[3] = {0};
+    size_t raw_lens[3] = {0};
+    size_t raw_count = 0;
+    char ***envp_ptr = _NSGetEnviron();
+    if (envp_ptr != NULL && *envp_ptr != NULL) {
+        char **envp = *envp_ptr;
+        for (size_t i = 0; envp[i] != NULL && raw_count < 3U; i++) {
+            char *entry = envp[i];
+            for (size_t k = 0; k < key_count; k++) {
+                size_t klen = strlen(kLaunchControlKeys[k]);
+                if (strncmp(entry, kLaunchControlKeys[k], klen) == 0 && entry[klen] == '=') {
+                    raw_entries[raw_count] = entry;
+                    raw_lens[raw_count] = strlen(entry);
+                    raw_count++;
+                    break;
+                }
+            }
+        }
+    }
+    for (size_t k = 0; k < key_count; k++) {
+        (void)unsetenv(kLaunchControlKeys[k]);
+    }
+    for (size_t i = 0; i < raw_count; i++) {
+        pt_secure_zero_env_bytes(raw_entries[i], raw_lens[i]);
+    }
+}
+
 __attribute__((visibility("hidden"))) void pt_ensure_playloader_early_init(void) {
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
@@ -187,13 +221,14 @@ __attribute__((visibility("hidden"))) void pt_ensure_playloader_early_init(void)
         pt_telemetry_shm_init(telemetry_bid, pt_get_host_user_root_cstr(), export_shm, telemetry_flags,
                               pt_get_spoofed_physical_memory(), pt_get_device_max_fps(), pt_get_device_model_cstr(),
                               pt_get_spoofed_ios_version_cstr());
-        if (![PTSafeMode isActive]) {
+        if (![PTSafeMode isActive] && ![settings strictEmulationMode]) {
             pt_synthetic_input_shm_init(telemetry_bid, pt_get_host_user_root_cstr());
         }
         if (rootWorkDir) {
             chdir("/");
             pt_invalidate_cached_cwd();
         }
+        pt_scrub_launch_control_env_early();
         pt_leave_internal_scope();
     });
 }

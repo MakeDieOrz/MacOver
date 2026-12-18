@@ -1267,13 +1267,16 @@ static NSString *ps_build_current_wk_geo_js(NSString **outKey) {
     if ([PTSafeMode isActive]) {
         return nil;
     }
+    uint64_t anchorGen = 0ULL;
+    if (!pt_virtual_location_get_anchor_generation(&anchorGen)) {
+        return nil;
+    }
     double lat = 0, lon = 0, alt = 0, acc = 6.5, vAcc = 9.8, speed = -1, course = -1;
     if (!pt_virtual_location_get_current_with_vacc(&lat, &lon, &alt, &acc, &vAcc, &speed, &course)) {
         return nil;
     }
     if (outKey != NULL) {
-        *outKey = [NSString stringWithFormat:@"%.8f|%.8f|%.3f|%.3f|%.3f|%.4f|%.4f",
-                   lat, lon, alt, acc, vAcc, speed, course];
+        *outKey = [NSString stringWithFormat:@"%llu", (unsigned long long)anchorGen];
     }
     return ps_build_wk_geolocation_override_js(lat, lon, alt, acc, vAcc, speed, course);
 }
@@ -1286,11 +1289,11 @@ static void ps_sync_wk_geo_script_to_ucc(id ucc, id contentWorld) {
     if (![ucc respondsToSelector:addSel]) {
         return;
     }
-    NSString *geoKey = nil;
-    NSString *geoSource = ps_build_current_wk_geo_js(&geoKey);
-    if (geoSource.length == 0 || geoKey.length == 0) {
+    uint64_t anchorGen = 0ULL;
+    if (!pt_virtual_location_get_anchor_generation(&anchorGen)) {
         return;
     }
+    NSString *geoKey = [NSString stringWithFormat:@"%llu", (unsigned long long)anchorGen];
     BOOL targetIsPage = ps_is_wk_page_content_world(contentWorld);
     SEL scriptsSel = [ucc respondsToSelector:@selector(pm_wk_userScripts)]
         ? @selector(pm_wk_userScripts)
@@ -1310,10 +1313,14 @@ static void ps_sync_wk_geo_script_to_ucc(id ucc, id contentWorld) {
         if (targetIsPage) {
             prevKey = objc_getAssociatedObject(ucc, &kPSWKUCCGeoStateKey);
         } else {
-            NSMutableDictionary *worldKeys = objc_getAssociatedObject(ucc, &kPSWKUCCGeoWorldsKey);
-            prevKey = worldKeys[[NSValue valueWithNonretainedObject:contentWorld]];
+            NSMapTable *worldKeys = objc_getAssociatedObject(ucc, &kPSWKUCCGeoWorldsKey);
+            prevKey = [worldKeys objectForKey:contentWorld];
         }
         if (hasGeoInTargetWorld && [prevKey isEqualToString:geoKey]) {
+            return;
+        }
+        NSString *geoSource = ps_build_current_wk_geo_js(NULL);
+        if (geoSource.length == 0) {
             return;
         }
         id geoScript = targetIsPage
@@ -1344,12 +1351,12 @@ static void ps_sync_wk_geo_script_to_ucc(id ucc, id contentWorld) {
         if (targetIsPage) {
             objc_setAssociatedObject(ucc, &kPSWKUCCGeoStateKey, geoKey, OBJC_ASSOCIATION_COPY_NONATOMIC);
         } else {
-            NSMutableDictionary *worldKeys = objc_getAssociatedObject(ucc, &kPSWKUCCGeoWorldsKey);
+            NSMapTable *worldKeys = objc_getAssociatedObject(ucc, &kPSWKUCCGeoWorldsKey);
             if (worldKeys == nil) {
-                worldKeys = [NSMutableDictionary dictionaryWithCapacity:2];
+                worldKeys = [NSMapTable weakToStrongObjectsMapTable];
                 objc_setAssociatedObject(ucc, &kPSWKUCCGeoWorldsKey, worldKeys, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             }
-            worldKeys[[NSValue valueWithNonretainedObject:contentWorld]] = geoKey;
+            [worldKeys setObject:geoKey forKey:contentWorld];
         }
     }
 }
@@ -2009,8 +2016,23 @@ static void ps_finish_wkwebview_init(id initialized, id cfg) {
 
 - (instancetype) pm_wk_initWithCoder:(NSCoder *)coder {
     id initialized = [self pm_wk_initWithCoder:coder];
-    ps_finish_wkwebview_init(initialized, nil);
+    if (initialized != nil) {
+        id cfg = [initialized respondsToSelector:@selector(configuration)]
+            ? ((id (*)(id, SEL))objc_msgSend)(initialized, @selector(configuration))
+            : nil;
+        ps_finish_wkwebview_init(initialized, cfg);
+    }
     return initialized;
+}
+
+- (void) pm_wk_cfg_setApplicationNameForUserAgent:(NSString *)applicationNameForUserAgent {
+    NSString *eff = applicationNameForUserAgent;
+    if (ps_wk_spoofing_active() &&
+        !ps_is_effective_system_or_playtools_caller(__builtin_return_address(0)) &&
+        [eff isKindOfClass:[NSString class]] && eff.length > 0) {
+        eff = ps_sanitize_mac_token_in_ua(eff);
+    }
+    [self pm_wk_cfg_setApplicationNameForUserAgent:eff];
 }
 
 - (void) pm_wk_setCustomUserAgent:(NSString *)customUserAgent {
@@ -2320,6 +2342,7 @@ __attribute__((visibility("hidden"))) void ps_install_webkit_hooks_if_loaded(voi
             static const pt_wk_inst_swizzle_t kInstSwizzles[] = {
                 { "WKWebViewConfiguration", "init", "pm_wk_cfg_init", 1 },
                 { "WKWebViewConfiguration", "initWithCoder:", "pm_wk_cfg_initWithCoder:", 1 },
+                { "WKWebViewConfiguration", "setApplicationNameForUserAgent:", "pm_wk_cfg_setApplicationNameForUserAgent:", 1 },
                 { "WKWebView", "initWithFrame:configuration:", "pm_wk_initWithFrame:configuration:", 0 },
                 { "WKWebView", "initWithCoder:", "pm_wk_initWithCoder:", 1 },
                 { "WKWebView", "setCustomUserAgent:", "pm_wk_setCustomUserAgent:", 0 },

@@ -11,14 +11,15 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define PT_MTLB_MAX_SIZE (64U * 1024U * 1024U)
-#define PT_MTLB_MAX_ENTRIES 16384U
-#define PT_BC_MAX_ABBREVS 64U
+#define PT_MTLB_MAX_SIZE (256U * 1024U * 1024U)
+#define PT_MTLB_MAX_ENTRIES 65536U
+#define PT_BC_MAX_ABBREVS 256U
 #define PT_BC_MAX_OPS 32U
 #define PT_BC_MAX_BLOCKINFO_IDS 16U
 #define PT_BC_MAX_RECORD_VALS 128U
-#define PT_BC_MAX_TARGETS 256U
-#define PT_BC_MAX_CONST_INTS 4096U
+#define PT_BC_MAX_TARGETS 1024U
+#define PT_BC_MAX_CONST_INTS 32768U
+#define PT_BC_MAX_DEPTH 16U
 
 enum { PT_BC_END_BLOCK = 0U, PT_BC_ENTER_SUBBLOCK = 1U, PT_BC_DEFINE_ABBREV = 2U, PT_BC_UNABBREV_RECORD = 3U };
 
@@ -85,6 +86,12 @@ typedef struct {
 } pt_bc_legacy_gv_t;
 
 typedef struct {
+    pt_bc_abbrev_t local_abbrevs[PT_BC_MAX_ABBREVS];
+    uint64_t vals[PT_BC_MAX_RECORD_VALS];
+    pt_bc_scalar_loc_t locs[PT_BC_MAX_RECORD_VALS];
+} pt_bc_walk_slot_t;
+
+typedef struct {
     const uint8_t *strtab;
     size_t strtab_len;
     bool has_strtab;
@@ -96,6 +103,8 @@ typedef struct {
     pt_bc_const_int_t const_ints[PT_BC_MAX_CONST_INTS];
     uint32_t const_int_count;
     pt_bc_blockinfo_table_t blockinfo;
+    pt_bc_walk_slot_t *walk_slots[PT_BC_MAX_DEPTH];
+    uint32_t walk_depth;
 } pt_bc_scan_ctx_t;
 
 typedef struct {
@@ -458,7 +467,18 @@ typedef bool (*pt_bc_subblock_cb_t)(pt_bc_reader_t *r, uint32_t sub_id, uint32_t
 static bool pt_bc_walk_block(pt_bc_reader_t *r, uint32_t abbrev_w, size_t block_end, uint32_t block_id,
                              pt_bc_scan_ctx_t *ctx, bool capture_locs, bool reject_subblocks,
                              pt_bc_record_cb_t record_cb, pt_bc_subblock_cb_t subblock_cb) {
-    pt_bc_abbrev_t local_abbrevs[PT_BC_MAX_ABBREVS];
+    if (ctx == NULL || ctx->walk_depth >= PT_BC_MAX_DEPTH) {
+        return false;
+    }
+    uint32_t depth = ctx->walk_depth;
+    if (ctx->walk_slots[depth] == NULL) {
+        ctx->walk_slots[depth] = (pt_bc_walk_slot_t *)malloc(sizeof(pt_bc_walk_slot_t));
+        if (ctx->walk_slots[depth] == NULL) {
+            return false;
+        }
+    }
+    pt_bc_walk_slot_t *slot = ctx->walk_slots[depth];
+    pt_bc_abbrev_t *local_abbrevs = slot->local_abbrevs;
     uint32_t local_count = 0U;
     pt_bc_blockinfo_entry_t *bi =
         (block_id != PT_BC_BLOCKINFO_ID) ? pt_bc_get_or_create_blockinfo(&ctx->blockinfo, block_id, false) : NULL;
@@ -469,18 +489,21 @@ static bool pt_bc_walk_block(pt_bc_reader_t *r, uint32_t abbrev_w, size_t block_
     }
     uint32_t cur_bid = 0U;
     bool has_cur_bid = false;
+    bool ok = false;
+    ctx->walk_depth = depth + 1U;
 
     while (r->bitpos < block_end) {
         uint64_t code = 0ULL;
         if (!pt_bc_read_bits(r, abbrev_w, &code)) {
-            return false;
+            goto done;
         }
         if (code == PT_BC_END_BLOCK) {
-            return pt_bc_align32(r);
+            ok = pt_bc_align32(r);
+            goto done;
         }
         if (code == PT_BC_ENTER_SUBBLOCK) {
             if (reject_subblocks || block_id == PT_BC_BLOCKINFO_ID) {
-                return false;
+                goto done;
             }
             uint64_t sub_id = 0ULL;
             uint64_t new_w = 0ULL;
@@ -488,23 +511,23 @@ static bool pt_bc_walk_block(pt_bc_reader_t *r, uint32_t abbrev_w, size_t block_
             if (!pt_bc_read_vbr(r, 8U, &sub_id) || !pt_bc_read_vbr(r, 4U, &new_w) || !pt_bc_align32(r) ||
                 !pt_bc_read_bits(r, 32U, &len_words) || r->bitpos > block_end ||
                 len_words > (block_end - r->bitpos) / 32U) {
-                return false;
+                goto done;
             }
             size_t sub_end = r->bitpos + (size_t)len_words * 32U;
             if (subblock_cb != NULL) {
                 if (new_w < 2U || new_w > 32U || !subblock_cb(r, (uint32_t)sub_id, (uint32_t)new_w, sub_end, ctx)) {
-                    return false;
+                    goto done;
                 }
                 r->bitpos = sub_end;
             } else if (!pt_bc_skip_block(r, sub_end)) {
-                return false;
+                goto done;
             }
             continue;
         }
         if (code == PT_BC_DEFINE_ABBREV) {
             pt_bc_abbrev_t ab_tmp;
             if (!pt_bc_read_abbrev_def(r, &ab_tmp)) {
-                return false;
+                goto done;
             }
             if (block_id == PT_BC_BLOCKINFO_ID) {
                 if (has_cur_bid) {
@@ -515,7 +538,7 @@ static bool pt_bc_walk_block(pt_bc_reader_t *r, uint32_t abbrev_w, size_t block_
                 }
             } else {
                 if (local_count >= PT_BC_MAX_ABBREVS) {
-                    return false;
+                    goto done;
                 }
                 local_abbrevs[local_count++] = ab_tmp;
             }
@@ -524,35 +547,37 @@ static bool pt_bc_walk_block(pt_bc_reader_t *r, uint32_t abbrev_w, size_t block_
 
         bool is_unabbrev = (code == PT_BC_UNABBREV_RECORD);
         if (block_id == PT_BC_BLOCKINFO_ID && !is_unabbrev) {
-            return false;
+            goto done;
         }
         const pt_bc_abbrev_t *ab = NULL;
         if (!is_unabbrev) {
             uint64_t idx = code - 4ULL;
             if (idx >= local_count) {
-                return false;
+                goto done;
             }
             ab = &local_abbrevs[idx];
         }
         uint32_t rc = 0U;
-        uint64_t vals[PT_BC_MAX_RECORD_VALS];
-        pt_bc_scalar_loc_t locs[PT_BC_MAX_RECORD_VALS];
         uint32_t nvals = 0U;
         const uint8_t *blob = NULL;
         size_t blob_len = 0U;
-        if (!pt_bc_decode_record(r, ab, is_unabbrev, &rc, vals, capture_locs ? locs : NULL, &nvals, &blob, &blob_len)) {
-            return false;
+        if (!pt_bc_decode_record(r, ab, is_unabbrev, &rc, slot->vals, capture_locs ? slot->locs : NULL, &nvals, &blob,
+                                 &blob_len)) {
+            goto done;
         }
         if (block_id == PT_BC_BLOCKINFO_ID) {
             if (rc == 1U && nvals >= 1U) {
-                cur_bid = (uint32_t)vals[0];
+                cur_bid = (uint32_t)slot->vals[0];
                 has_cur_bid = true;
             }
-        } else if (record_cb != NULL && !record_cb(rc, vals, capture_locs ? locs : NULL, nvals, blob, blob_len, ctx)) {
-            return false;
+        } else if (record_cb != NULL &&
+                   !record_cb(rc, slot->vals, capture_locs ? slot->locs : NULL, nvals, blob, blob_len, ctx)) {
+            goto done;
         }
     }
-    return false;
+done:
+    ctx->walk_depth = depth;
+    return ok;
 }
 
 static bool pt_bc_on_strtab_record(uint32_t rc, const uint64_t *vals, const pt_bc_scalar_loc_t *locs, uint32_t nvals,
@@ -713,7 +738,8 @@ static bool pt_patch_air_sampler_constant(uint64_t old_u64, uint64_t *out_u64) {
     // bit 9  (0x0200): mag_filter::linear
     // bit 11 (0x0800): min_filter::linear
     // bits 13..14 (0x6000): mip_filter (0=none, 0x2000=nearest, 0x4000=linear)
-    uint64_t patched = old_u64 & ~(UINT64_C(0x0200) | UINT64_C(0x0800));
+    // bits 20..23 (0x00F00000): max_anisotropy - 1 (0=1, ..., 15=16)
+    uint64_t patched = old_u64 & ~(UINT64_C(0x0200) | UINT64_C(0x0800) | UINT64_C(0x00F00000));
     if ((patched & UINT64_C(0x6000)) == UINT64_C(0x4000)) {
         patched = (patched & ~UINT64_C(0x6000)) | UINT64_C(0x2000);
     }
@@ -733,6 +759,17 @@ static void pt_bc_scan_ctx_reset(pt_bc_scan_ctx_t *ctx) {
     ctx->legacy_gv_count = 0U;
     ctx->const_int_count = 0U;
     ctx->blockinfo.count = 0U;
+    ctx->walk_depth = 0U;
+}
+
+static void pt_bc_scan_ctx_free(pt_bc_scan_ctx_t *ctx) {
+    if (ctx == NULL) {
+        return;
+    }
+    for (uint32_t i = 0U; i < PT_BC_MAX_DEPTH; i++) {
+        free(ctx->walk_slots[i]);
+    }
+    free(ctx);
 }
 
 static inline bool pt_bc_read_top_subblock(pt_bc_reader_t *r, uint32_t *out_sub_id, uint32_t *out_new_w,
@@ -821,7 +858,7 @@ static bool pt_rewrite_bitcode_slice_cow(const uint8_t *in_bytes, size_t in_len,
     }
 
     if (*inout_ctx == NULL) {
-        *inout_ctx = (pt_bc_scan_ctx_t *)malloc(sizeof(pt_bc_scan_ctx_t));
+        *inout_ctx = (pt_bc_scan_ctx_t *)calloc(1U, sizeof(pt_bc_scan_ctx_t));
         if (*inout_ctx == NULL) {
             return false;
         }
@@ -1035,7 +1072,7 @@ bool pt_metallib_rewrite_constexpr_samplers_nearest(const uint8_t *in_bytes, siz
         }
     }
 
-    free(scan_ctx);
+    pt_bc_scan_ctx_free(scan_ctx);
     free(ht);
 
     if (!any_modified || buf == NULL) {

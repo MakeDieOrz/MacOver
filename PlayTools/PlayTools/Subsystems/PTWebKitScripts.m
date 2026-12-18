@@ -56,6 +56,12 @@ static NSString *ps_wk_vfile_guard_nonce(void) {
     return ps_wk_cached_nonce(&onceToken, &s_nonce);
 }
 
+static NSString *ps_wk_geo_channel_nonce(void) {
+    static NSString *s_nonce = nil;
+    static dispatch_once_t onceToken;
+    return ps_wk_cached_nonce(&onceToken, &s_nonce);
+}
+
 // Shared JS snippets compiled once and expanded into both workerBootstrap
 // (whose Function.prototype.toString source must stay self-contained) and outer scopes.
 #define PT_JS_BLOCKED_WEBGL_EXTS \
@@ -89,7 +95,7 @@ static NSString *ps_wk_vfile_guard_nonce(void) {
     "        } catch (_) {}\n" \
     "      }\n"
 
-#define PT_JS_COMPAT13_STRIP_BODY(G, OBJ, WRAPPED, MARK_FN) \
+#define PT_JS_COMPAT13_STRIP_BODY(G, OBJ, WRAPPED, TARGETS, MARK_FN) \
     "            const _gDel = ['WeakRef','FinalizationRegistry','BigInt','BigInt64Array','BigUint64Array','AggregateError','structuredClone','Float16Array','Iterator','WebGL2RenderingContext'];\n" \
     "            for (let _gi = 0; _gi < _gDel.length; _gi++) delete " G "[_gDel[_gi]];\n" \
     "            const _pDel = [\n" \
@@ -121,25 +127,95 @@ static NSString *ps_wk_vfile_guard_nonce(void) {
     "              const _tgt = _pDel[_pi][0], _ks = _pDel[_pi][1];\n" \
     "              if (_tgt) { for (let _ki = 0; _ki < _ks.length; _ki++) delete _tgt[_ks[_ki]]; }\n" \
     "            }\n" \
-    "            const _errNames = ['Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'URIError', 'EvalError'];\n" \
-    "            for (let _ei = 0; _ei < _errNames.length; _ei++) {\n" \
-    "              const _en = _errNames[_ei];\n" \
-    "              const _OrigE = " G "[_en];\n" \
-    "              if (typeof _OrigE === 'function' && !" WRAPPED ".has(_OrigE)) {\n" \
-    "                const _WrappedE = function(message) {\n" \
-    "                  const a = arguments.length > 0 ? [message] : [];\n" \
-    "                  if (new.target) {\n" \
-    "                    return (" G ".Reflect && " G ".Reflect.construct) ? " G ".Reflect.construct(_OrigE, a, new.target) : (a.length ? new _OrigE(a[0]) : new _OrigE());\n" \
-    "                  }\n" \
-    "                  return a.length ? _OrigE(a[0]) : _OrigE();\n" \
-    "                };\n" \
-    "                _WrappedE.prototype = _OrigE.prototype;\n" \
-    "                try { " OBJ ".setPrototypeOf(_WrappedE, _OrigE); } catch (_) {}\n" \
-    "                try { " OBJ ".defineProperty(_OrigE.prototype, 'constructor', { value: _WrappedE, configurable: true, writable: true, enumerable: false }); } catch (_) {}\n" \
-    "                " MARK_FN "(_WrappedE, 'function ' + _en + '() {\\n    [native code]\\n}', _en, " OBJ ");\n" \
-    "                try { " OBJ ".defineProperty(" G ", _en, { value: _WrappedE, configurable: true, writable: true, enumerable: false }); } catch (_) {}\n" \
+    "            const _OrigErrProxy = " G ".Proxy;\n" \
+    "            if (typeof _OrigErrProxy === 'function') {\n" \
+    "              const _errNames = ['Error', 'TypeError', 'RangeError', 'SyntaxError', 'ReferenceError', 'URIError', 'EvalError'];\n" \
+    "              for (let _ei = 0; _ei < _errNames.length; _ei++) {\n" \
+    "                const _en = _errNames[_ei];\n" \
+    "                const _OrigE = " G "[_en];\n" \
+    "                if (typeof _OrigE === 'function' && !" WRAPPED ".has(_OrigE)) {\n" \
+    "                  const _WrappedE = new _OrigErrProxy(_OrigE, {\n" \
+    "                    apply(target, thisArg, args) {\n" \
+    "                      const a = (args && args.length > 0) ? [args[0]] : [];\n" \
+    "                      return a.length ? target(a[0]) : target();\n" \
+    "                    },\n" \
+    "                    construct(target, args, newTarget) {\n" \
+    "                      const a = (args && args.length > 0) ? [args[0]] : [];\n" \
+    "                      return (" G ".Reflect && " G ".Reflect.construct) ? " G ".Reflect.construct(target, a, newTarget) : (a.length ? new target(a[0]) : new target());\n" \
+    "                    }\n" \
+    "                  });\n" \
+    "                  try { if (" TARGETS ") " TARGETS ".set(_WrappedE, _OrigE); } catch (_) {}\n" \
+    "                  try { " OBJ ".defineProperty(_OrigE.prototype, 'constructor', { value: _WrappedE, configurable: true, writable: true, enumerable: false }); } catch (_) {}\n" \
+    "                  " MARK_FN "(_WrappedE, 'function ' + _en + '() {\\n    [native code]\\n}', _en, " OBJ ");\n" \
+    "                  try { " OBJ ".defineProperty(" G ", _en, { value: _WrappedE, configurable: true, writable: true, enumerable: false }); } catch (_) {}\n" \
+    "                }\n" \
     "              }\n" \
     "            }\n"
+
+#define PT_JS_PATCH_WEBGPU_BODY(G, OBJ, WRAPPED, MARK_FN, DEF_GETTER, WIN_ARG) \
+    "      try {\n" \
+    "        const _gpuObj = " G ".navigator && " G ".navigator.gpu;\n" \
+    "        const _gpuProto = (" G ".GPU && " G ".GPU.prototype) || (_gpuObj ? " OBJ ".getPrototypeOf(_gpuObj) : null);\n" \
+    "        const _gpuTarget = (_gpuProto && typeof _gpuProto.requestAdapter === 'function' && (!_gpuObj || !" OBJ ".getOwnPropertyDescriptor(_gpuObj, 'requestAdapter'))) ? _gpuProto : _gpuObj;\n" \
+    "        const _gpuInfoMap = new WeakMap();\n" \
+    "        const _patchedInfoProtos = new WeakSet();\n" \
+    "        const _patchedAdapters = new WeakSet();\n" \
+    "        const _spMap = { vendor: 'apple', architecture: 'apple-gpu', device: '', description: '' };\n" \
+    "        const _patchAdapterInfoProto = function(_infoObj) {\n" \
+    "          const _ip = (" G ".GPUAdapterInfo && " G ".GPUAdapterInfo.prototype) || (_infoObj ? " OBJ ".getPrototypeOf(_infoObj) : null);\n" \
+    "          if (!_ip || _ip === " OBJ ".prototype || _patchedInfoProtos.has(_ip)) return;\n" \
+    "          _patchedInfoProtos.add(_ip);\n" \
+    "          ['vendor', 'architecture', 'device', 'description'].forEach(function(_k) {\n" \
+    "            const _kd = " OBJ ".getOwnPropertyDescriptor(_ip, _k);\n" \
+    "            if (_kd && typeof _kd.get === 'function' && _kd.configurable !== false && !" WRAPPED ".has(_kd.get)) {\n" \
+    "              const _og = _kd.get;\n" \
+    "              " DEF_GETTER "(_ip, _k, function() {\n" \
+    "                const _rec = _gpuInfoMap.get(this);\n" \
+    "                return _rec ? _rec[_k] : (_og.call(this), _spMap[_k]);\n" \
+    "              }, " WIN_ARG ");\n" \
+    "            }\n" \
+    "          });\n" \
+    "        };\n" \
+    "        const _patchAdapterProto = function(_ap) {\n" \
+    "          if (!_ap || _ap === " OBJ ".prototype) return;\n" \
+    "          const _id = " OBJ ".getOwnPropertyDescriptor(_ap, 'info');\n" \
+    "          if (_id && typeof _id.get === 'function' && _id.configurable !== false && !" WRAPPED ".has(_id.get)) {\n" \
+    "            const _origInfoGet = _id.get;\n" \
+    "            " DEF_GETTER "(_ap, 'info', function() {\n" \
+    "              const _res = _origInfoGet.call(this);\n" \
+    "              if (_res && typeof _res === 'object' && (_patchedAdapters.has(this) || " G ".GPUAdapter)) {\n" \
+    "                if (!_gpuInfoMap.has(_res)) _gpuInfoMap.set(_res, _spMap);\n" \
+    "                _patchAdapterInfoProto(_res);\n" \
+    "              }\n" \
+    "              return _res;\n" \
+    "            }, " WIN_ARG ");\n" \
+    "          }\n" \
+    "        };\n" \
+    "        if (" G ".GPUAdapter && " G ".GPUAdapter.prototype) _patchAdapterProto(" G ".GPUAdapter.prototype);\n" \
+    "        if (" G ".GPUAdapterInfo && " G ".GPUAdapterInfo.prototype) _patchAdapterInfoProto(null);\n" \
+    "        if (_gpuTarget && typeof _gpuTarget.requestAdapter === 'function' && !" WRAPPED ".has(_gpuTarget.requestAdapter)) {\n" \
+    "          const _origReqAdapter = _gpuTarget.requestAdapter;\n" \
+    "          const _wrappedReqAdapter = ({ requestAdapter() {\n" \
+    "            return _origReqAdapter.apply(this, arguments).then(function(_adapter) {\n" \
+    "              if (_adapter && typeof _adapter === 'object') {\n" \
+    "                _patchedAdapters.add(_adapter);\n" \
+    "                const _ap = (" G ".GPUAdapter && " G ".GPUAdapter.prototype) || " OBJ ".getPrototypeOf(_adapter);\n" \
+    "                _patchAdapterProto(_ap);\n" \
+    "                try {\n" \
+    "                  const _info = _adapter.info;\n" \
+    "                  if (_info && typeof _info === 'object') {\n" \
+    "                    _gpuInfoMap.set(_info, _spMap);\n" \
+    "                    _patchAdapterInfoProto(_info);\n" \
+    "                  }\n" \
+    "                } catch (_) {}\n" \
+    "              }\n" \
+    "              return _adapter;\n" \
+    "            });\n" \
+    "          } }).requestAdapter;\n" \
+    "          " MARK_FN "(_wrappedReqAdapter, 'function requestAdapter() {\\n    [native code]\\n}', 'requestAdapter', " OBJ ");\n" \
+    "          try { _gpuTarget.requestAdapter = _wrappedReqAdapter; } catch (_) {}\n" \
+    "        }\n" \
+    "      } catch (_) {}\n"
 
 #define PT_JS_PATCH_UA_BODY(NP, OBJ, UA_TOK, DEF_GETTER, WIN_ARG) \
     "      ['userAgent', 'appVersion'].forEach(function(_up) {\n" \
@@ -288,7 +364,6 @@ __attribute__((visibility("hidden"))) NSString *ps_build_wk_env_user_script_sour
         "  const patchedWindows = new WeakSet();\n"
         "  const patchedOriProtos = new WeakSet();\n"
         "  const debugExtContexts = new WeakSet();\n"
-        "  const touchHandlerMap = new WeakMap();\n"
         "  const mqlMediaMap = new WeakMap();\n"
         "  const origSetTimeout = (typeof setTimeout === 'function') ? setTimeout : null;\n"
         "  const macDevLabelRe = /facetime|macbook|mac\\s*mini|mac\\s*studio|mac\\s*pro|imac|studio\\s*display|pro\\s*display|apple\\s*display|continuity|desk\\s*view|logitech|elgato|sony|razer|obs\\s*virtual|blackhole|loopback|zoomaudiodevice|teamsaudiodevice|soundflower|vb-cable|krisp|uvc|isight|usb\\s*audio|displayport|aggregate|virtual\\s*camera|builtin/i;\n"
@@ -318,15 +393,44 @@ __attribute__((visibility("hidden"))) NSString *ps_build_wk_env_user_script_sour
         "    }\n"
         "    return fn;\n"
         "  }\n"
-        "  function defGetter(obj, prop, fn, winObj, enumOverride) {\n"
+        "  function defGetter(obj, prop, fn, winObj, enumOverride, replaceable, skipOrigCheck) {\n"
         "    if (!obj) return;\n"
         "    const Obj = (winObj && winObj.Object) || Object;\n"
+        "    const TypeErr = (winObj && winObj.TypeError) || TypeError;\n"
         "    try {\n"
         "      const d = Obj.getOwnPropertyDescriptor(obj, prop);\n"
         "      if (d && d.configurable === false) return;\n"
-        "      markNativeFn(fn, 'function get ' + prop + '() {\\n    [native code]\\n}', 'get ' + prop, Obj);\n"
+        "      const origGet = (d && typeof d.get === 'function') ? d.get : null;\n"
+        "      const origSet = (d && typeof d.set === 'function') ? d.set : undefined;\n"
+        "      const wrappedGet = Obj.getOwnPropertyDescriptor(({ get [prop]() {\n"
+        "        if (!skipOrigCheck) {\n"
+        "          if (origGet) {\n"
+        "            try { origGet.call(this); } catch (e) {\n"
+        "              if (e && e.name === 'TypeError' && !(e instanceof TypeErr)) {\n"
+        "                throw new TypeErr(e.message || 'Illegal invocation');\n"
+        "              }\n"
+        "              throw e;\n"
+        "            }\n"
+        "          } else if (winObj && obj === winObj) {\n"
+        "            if (this !== winObj) throw new TypeErr('Illegal invocation');\n"
+        "          } else if (winObj && winObj.Window && winObj.Window.prototype && obj === winObj.Window.prototype) {\n"
+        "            if (this !== winObj) throw new TypeErr('Illegal invocation');\n"
+        "          }\n"
+        "        }\n"
+        "        return fn.call(this);\n"
+        "      } }), prop).get;\n"
+        "      markNativeFn(wrappedGet, 'function get ' + prop + '() {\\n    [native code]\\n}', 'get ' + prop, Obj);\n"
+        "      let effSet = origSet;\n"
+        "      if (replaceable === true && !effSet) {\n"
+        "        const wrappedSet = Obj.getOwnPropertyDescriptor(({ set [prop](v) {\n"
+        "          Obj.defineProperty(this, prop, { value: v, writable: true, enumerable: true, configurable: true });\n"
+        "        } }), prop).set;\n"
+        "        markNativeFn(wrappedSet, 'function set ' + prop + '() {\\n    [native code]\\n}', 'set ' + prop, Obj);\n"
+        "        effSet = wrappedSet;\n"
+        "      }\n"
         "      Obj.defineProperty(obj, prop, {\n"
-        "        get: fn,\n"
+        "        get: wrappedGet,\n"
+        "        set: effSet,\n"
         "        configurable: true,\n"
         "        enumerable: (typeof enumOverride === 'boolean') ? enumOverride : (d ? d.enumerable : true)\n"
         "      });\n"
@@ -385,7 +489,7 @@ __attribute__((visibility("hidden"))) NSString *ps_build_wk_env_user_script_sour
 PT_JS_PROXY_WRAP_BODY("globalThis", "Object", "wWrappedFns", "wProxyTargets", "wMark")
         "    if (wCompat13 === true) {\n"
         "      try {\n"
-PT_JS_COMPAT13_STRIP_BODY("globalThis", "Object", "wWrappedFns", "wMark")
+PT_JS_COMPAT13_STRIP_BODY("globalThis", "Object", "wWrappedFns", "wProxyTargets", "wMark")
         "      } catch (_) {}\n"
         "    }\n"
         "    function wDefGetter(obj, prop, fn) {\n"
@@ -393,9 +497,16 @@ PT_JS_COMPAT13_STRIP_BODY("globalThis", "Object", "wWrappedFns", "wMark")
         "      try {\n"
         "        const d = Object.getOwnPropertyDescriptor(obj, prop);\n"
         "        if (d && d.configurable === false) return;\n"
-        "        wMark(fn, 'function get ' + prop + '() {\\n    [native code]\\n}', 'get ' + prop);\n"
+        "        const origGet = (d && typeof d.get === 'function') ? d.get : null;\n"
+        "        const origSet = (d && typeof d.set === 'function') ? d.set : undefined;\n"
+        "        const wrappedGet = Object.getOwnPropertyDescriptor(({ get [prop]() {\n"
+        "          if (origGet) origGet.call(this);\n"
+        "          return fn.call(this);\n"
+        "        } }), prop).get;\n"
+        "        wMark(wrappedGet, 'function get ' + prop + '() {\\n    [native code]\\n}', 'get ' + prop);\n"
         "        Object.defineProperty(obj, prop, {\n"
-        "          get: fn,\n"
+        "          get: wrappedGet,\n"
+        "          set: origSet,\n"
         "          configurable: true,\n"
         "          enumerable: d ? d.enumerable : true\n"
         "        });\n"
@@ -424,11 +535,15 @@ PT_JS_COMPAT13_STRIP_BODY("globalThis", "Object", "wWrappedFns", "wMark")
         "    if (np) {\n"
         "      wDefGetter(np, 'platform', () => p);\n"
         "      wDefGetter(np, 'hardwareConcurrency', () => c);\n"
-        "      wDefGetter(np, 'maxTouchPoints', () => 5);\n"
+        "      if ('maxTouchPoints' in np) wDefGetter(np, 'maxTouchPoints', () => 5);\n"
         "      wDefGetter(np, 'vendor', () => 'Apple Computer, Inc.');\n"
-        "      if (wCompat13 === true && ('gpu' in np)) {\n"
-        "        try { delete np.gpu; } catch (_) {}\n"
-        "        if ('gpu' in np) wDefGetter(np, 'gpu', () => undefined);\n"
+        "      if (wCompat13 === true) {\n"
+        "        if ('gpu' in np) {\n"
+        "          try { delete np.gpu; } catch (_) {}\n"
+        "          if ('gpu' in np) wDefGetter(np, 'gpu', () => undefined);\n"
+        "        }\n"
+        "      } else {\n"
+PT_JS_PATCH_WEBGPU_BODY("globalThis", "Object", "wWrappedFns", "wMark", "wDefGetter", "globalThis")
         "      }\n"
 PT_JS_PATCH_UA_BODY("np", "Object", "u", "wDefGetter", "globalThis")
         "    }\n"
@@ -513,6 +628,7 @@ PT_JS_PATCH_OFFSCREEN_BODY("", "Object", "(wCompat13 === true)", "wWrappedFns", 
         "          return args.length > 1 ? new OrigRequest(args[0], args[1]) : new OrigRequest(args[0]);\n"
         "        };\n"
         "        WrappedRequest.prototype = OrigRequest.prototype;\n"
+        "        try { Object.defineProperty(OrigRequest.prototype, 'constructor', { value: WrappedRequest, writable: true, enumerable: false, configurable: true }); } catch (_) {}\n"
         "        try { Object.setPrototypeOf(WrappedRequest, OrigRequest); } catch (_) {}\n"
         "        wMark(WrappedRequest, 'function Request() {\\n    [native code]\\n}', 'Request');\n"
         "        wAssignGlobal('Request', WrappedRequest);\n"
@@ -545,7 +661,7 @@ PT_JS_PATCH_OFFSCREEN_BODY("", "Object", "(wCompat13 === true)", "wWrappedFns", 
         "      const esCtor = (typeof self !== 'undefined' && self.EventSource) || (typeof EventSource !== 'undefined' ? EventSource : null);\n"
         "      if (typeof esCtor === 'function' && !wWrappedFns.has(esCtor)) {\n"
         "        const OrigEventSource = esCtor;\n"
-        "        const WrappedEventSource = function EventSource(url, eventSourceInitDict) {\n"
+        "        const WrappedEventSource = function EventSource(url) {\n"
         "          const args = Array.prototype.slice.call(arguments);\n"
         "          if (args.length > 0 && typeof args[0] === 'string') {\n"
         "            args[0] = resolveRelURL(args[0]);\n"
@@ -559,6 +675,7 @@ PT_JS_PATCH_OFFSCREEN_BODY("", "Object", "(wCompat13 === true)", "wWrappedFns", 
         "          return args.length > 1 ? new OrigEventSource(args[0], args[1]) : new OrigEventSource(args[0]);\n"
         "        };\n"
         "        WrappedEventSource.prototype = OrigEventSource.prototype;\n"
+        "        try { Object.defineProperty(OrigEventSource.prototype, 'constructor', { value: WrappedEventSource, writable: true, enumerable: false, configurable: true }); } catch (_) {}\n"
         "        try { Object.setPrototypeOf(WrappedEventSource, OrigEventSource); } catch (_) {}\n"
         "        wMark(WrappedEventSource, 'function EventSource() {\\n    [native code]\\n}', 'EventSource');\n"
         "        wAssignGlobal('EventSource', WrappedEventSource);\n"
@@ -566,7 +683,7 @@ PT_JS_PATCH_OFFSCREEN_BODY("", "Object", "(wCompat13 === true)", "wWrappedFns", 
         "      const wsCtor = (typeof self !== 'undefined' && self.WebSocket) || (typeof WebSocket !== 'undefined' ? WebSocket : null);\n"
         "      if (typeof wsCtor === 'function' && !wWrappedFns.has(wsCtor)) {\n"
         "        const OrigWebSocket = wsCtor;\n"
-        "        const WrappedWebSocket = function WebSocket(url, protocols) {\n"
+        "        const WrappedWebSocket = function WebSocket(url) {\n"
         "          const args = Array.prototype.slice.call(arguments);\n"
         "          if (args.length > 0 && typeof args[0] === 'string') {\n"
         "            const rawWS = args[0].trim();\n"
@@ -583,6 +700,7 @@ PT_JS_PATCH_OFFSCREEN_BODY("", "Object", "(wCompat13 === true)", "wWrappedFns", 
         "          return args.length > 1 ? new OrigWebSocket(args[0], args[1]) : new OrigWebSocket(args[0]);\n"
         "        };\n"
         "        WrappedWebSocket.prototype = OrigWebSocket.prototype;\n"
+        "        try { Object.defineProperty(OrigWebSocket.prototype, 'constructor', { value: WrappedWebSocket, writable: true, enumerable: false, configurable: true }); } catch (_) {}\n"
         "        try { Object.setPrototypeOf(WrappedWebSocket, OrigWebSocket); } catch (_) {}\n"
         "        wMark(WrappedWebSocket, 'function WebSocket() {\\n    [native code]\\n}', 'WebSocket');\n"
         "        wAssignGlobal('WebSocket', WrappedWebSocket);\n"
@@ -722,6 +840,7 @@ PT_JS_PATCH_OFFSCREEN_BODY("", "Object", "(wCompat13 === true)", "wWrappedFns", 
         "        }\n"
         "      };\n"
         "      WrappedChildWorker.prototype = OrigWorker.prototype;\n"
+        "      try { Object.defineProperty(OrigWorker.prototype, 'constructor', { value: WrappedChildWorker, writable: true, enumerable: false, configurable: true }); } catch (_) {}\n"
         "      try { Object.setPrototypeOf(WrappedChildWorker, OrigWorker); } catch (_) {}\n"
         "      wMark(WrappedChildWorker, 'function Worker() {\\n    [native code]\\n}', 'Worker');\n"
         "      wAssignGlobal('Worker', WrappedChildWorker);\n"
@@ -919,7 +1038,14 @@ PT_JS_PATCH_WEBGL_BODY("ctor", "ObjCtor", "wrappedFns", "blockedWebGLExts", "deb
         "    if (prefix === 'max-') return actual <= val;\n"
         "    return actual === val;\n"
         "  }\n"
-        "  function rewriteMediaQuery(q, sw, sh) {\n"
+        "  function evalRangeOp(lhs, op, rhs) {\n"
+        "    if (op === '>=') return lhs >= rhs;\n"
+        "    if (op === '<=') return lhs <= rhs;\n"
+        "    if (op === '>') return lhs > rhs;\n"
+        "    if (op === '<') return lhs < rhs;\n"
+        "    return lhs === rhs;\n"
+        "  }\n"
+        "  function rewriteMediaQuery(q, sw, sh, dprVal) {\n"
         "    const orig = String(q);\n"
         "    let changed = false;\n"
         "    let rw = orig.replace(/\\(\\s*(any-)?pointer\\s*:\\s*(none|coarse|fine)\\s*\\)/gi, function(full, anyP, val) {\n"
@@ -941,6 +1067,44 @@ PT_JS_PATCH_WEBGL_BODY("ctor", "ObjCtor", "wrappedFns", "blockedWebGLExts", "deb
         "      changed = true;\n"
         "      return pass ? '(min-width: 0px)' : '(min-width: 999999px)';\n"
         "    });\n"
+        "    if (!compat13) {\n"
+        "      rw = rw.replace(/\\(\\s*([0-9]+(?:\\.[0-9]+)?)px\\s*(<=|<|>=|>)\\s*device-(width|height)\\s*(<=|<|>=|>)\\s*([0-9]+(?:\\.[0-9]+)?)px\\s*\\)/gi, function(full, lNum, op1, dim, op2, rNum) {\n"
+        "        const actual = (dim.toLowerCase() === 'width') ? sw : sh;\n"
+        "        const pass = evalRangeOp(parseFloat(lNum), op1, actual) && evalRangeOp(actual, op2, parseFloat(rNum));\n"
+        "        changed = true;\n"
+        "        return pass ? '(min-width: 0px)' : '(min-width: 999999px)';\n"
+        "      });\n"
+        "      rw = rw.replace(/\\(\\s*device-(width|height)\\s*(>=|<=|>|<|=)\\s*([0-9]+(?:\\.[0-9]+)?)px\\s*\\)/gi, function(full, dim, op, numStr) {\n"
+        "        const actual = (dim.toLowerCase() === 'width') ? sw : sh;\n"
+        "        const pass = evalRangeOp(actual, op, parseFloat(numStr));\n"
+        "        changed = true;\n"
+        "        return pass ? '(min-width: 0px)' : '(min-width: 999999px)';\n"
+        "      });\n"
+        "      rw = rw.replace(/\\(\\s*([0-9]+(?:\\.[0-9]+)?)px\\s*(>=|<=|>|<|=)\\s*device-(width|height)\\s*\\)/gi, function(full, numStr, op, dim) {\n"
+        "        const actual = (dim.toLowerCase() === 'width') ? sw : sh;\n"
+        "        const pass = evalRangeOp(parseFloat(numStr), op, actual);\n"
+        "        changed = true;\n"
+        "        return pass ? '(min-width: 0px)' : '(min-width: 999999px)';\n"
+        "      });\n"
+        "    }\n"
+        "    rw = rw.replace(/\\(\\s*-webkit-(min-|max-)?device-pixel-ratio\\s*:\\s*([0-9]+(?:\\.[0-9]+)?)\\s*\\)/gi, function(full, pre, numStr) {\n"
+        "      const p = pre ? pre.toLowerCase() : '';\n"
+        "      const pass = evalMediaCmp(p, dprVal, parseFloat(numStr));\n"
+        "      changed = true;\n"
+        "      return pass ? '(min-width: 0px)' : '(min-width: 999999px)';\n"
+        "    });\n"
+        "    if (!compat13) {\n"
+        "      rw = rw.replace(/\\(\\s*(min-|max-)?resolution\\s*:\\s*([0-9]+(?:\\.[0-9]+)?)(dppx|dpi|dpcm|x)\\s*\\)/gi, function(full, pre, numStr, unit) {\n"
+        "        const p = pre ? pre.toLowerCase() : '';\n"
+        "        const u = unit.toLowerCase();\n"
+        "        let qDppx = parseFloat(numStr);\n"
+        "        if (u === 'dpi') qDppx = qDppx / 96.0;\n"
+        "        else if (u === 'dpcm') qDppx = (qDppx * 2.54) / 96.0;\n"
+        "        const pass = evalMediaCmp(p, dprVal, qDppx);\n"
+        "        changed = true;\n"
+        "        return pass ? '(min-width: 0px)' : '(min-width: 999999px)';\n"
+        "      });\n"
+        "    }\n"
         "    return changed ? rw : null;\n"
         "  }\n"
         "  function patchWindow(win) {\n"
@@ -1021,40 +1185,10 @@ PT_JS_PROXY_WRAP_BODY("win", "winObj", "wrappedFns", "proxyTargets", "markNative
         "              try { delete navProto.gpu; } catch (_) {}\n"
         "              if ('gpu' in navProto) defGetter(navProto, 'gpu', () => undefined, win);\n"
         "            }\n"
-PT_JS_COMPAT13_STRIP_BODY("win", "winObj", "wrappedFns", "markNativeFn")
+PT_JS_COMPAT13_STRIP_BODY("win", "winObj", "wrappedFns", "proxyTargets", "markNativeFn")
         "          } catch (_) {}\n"
         "        } else {\n"
-        "          try {\n"
-        "            const gpuObj = win.navigator && win.navigator.gpu;\n"
-        "            const gpuProto = (win.GPU && win.GPU.prototype) || (gpuObj ? winObj.getPrototypeOf(gpuObj) : null);\n"
-        "            const gpuTarget = (gpuProto && typeof gpuProto.requestAdapter === 'function' && (!gpuObj || !winObj.getOwnPropertyDescriptor(gpuObj, 'requestAdapter'))) ? gpuProto : gpuObj;\n"
-        "            if (gpuTarget && typeof gpuTarget.requestAdapter === 'function' && !wrappedFns.has(gpuTarget.requestAdapter)) {\n"
-        "              const origReqAdapter = gpuTarget.requestAdapter;\n"
-        "              const patchGPUAdapter = function(adapter) {\n"
-        "                if (!adapter || typeof adapter !== 'object') return adapter;\n"
-        "                try {\n"
-        "                  const origInfo = adapter.info;\n"
-        "                  const infoProto = origInfo ? winObj.getPrototypeOf(origInfo) : winObj.prototype;\n"
-        "                  const maskedInfo = winObj.create(infoProto);\n"
-        "                  winObj.defineProperty(maskedInfo, 'vendor', { value: 'apple', enumerable: true, configurable: true });\n"
-        "                  winObj.defineProperty(maskedInfo, 'architecture', { value: 'apple-gpu', enumerable: true, configurable: true });\n"
-        "                  winObj.defineProperty(maskedInfo, 'device', { value: '', enumerable: true, configurable: true });\n"
-        "                  winObj.defineProperty(maskedInfo, 'description', { value: '', enumerable: true, configurable: true });\n"
-        "                  if (origInfo && typeof origInfo.subgroupMinSize === 'number') {\n"
-        "                    winObj.defineProperty(maskedInfo, 'subgroupMinSize', { value: origInfo.subgroupMinSize, enumerable: true, configurable: true });\n"
-        "                    winObj.defineProperty(maskedInfo, 'subgroupMaxSize', { value: origInfo.subgroupMaxSize, enumerable: true, configurable: true });\n"
-        "                  }\n"
-        "                  defGetter(adapter, 'info', () => maskedInfo, win);\n"
-        "                } catch (_) {}\n"
-        "                return adapter;\n"
-        "              };\n"
-        "              const wrappedReqAdapter = ({ requestAdapter() {\n"
-        "                return origReqAdapter.apply(this, arguments).then(patchGPUAdapter);\n"
-        "              } }).requestAdapter;\n"
-        "              markNativeFn(wrappedReqAdapter, 'function requestAdapter() {\\n    [native code]\\n}', 'requestAdapter', winObj);\n"
-        "              try { gpuTarget.requestAdapter = wrappedReqAdapter; } catch (_) {}\n"
-        "            }\n"
-        "          } catch (_) {}\n"
+PT_JS_PATCH_WEBGPU_BODY("win", "winObj", "wrappedFns", "markNativeFn", "defGetter", "win")
         "        }\n"
         "        const emptyPlugins = makeEmptyArrayLike(win.PluginArray ? win.PluginArray.prototype : winObj.prototype, win);\n"
         "        const emptyMimeTypes = makeEmptyArrayLike(win.MimeTypeArray ? win.MimeTypeArray.prototype : winObj.prototype, win);\n"
@@ -1173,9 +1307,12 @@ PT_JS_PATCH_UA_BODY("navProto", "winObj", "uaToken", "defGetter", "win")
         "        if (origMaxCh && typeof origMaxCh.get === 'function' && origMaxCh.configurable !== false && !wrappedFns.has(origMaxCh.get)) {\n"
         "          const maxChGet = winObj.getOwnPropertyDescriptor(({ get maxChannelCount() {\n"
         "            const v = origMaxCh.get.call(this);\n"
+        "            if (typeof win.OfflineAudioContext === 'function' && this && this.context instanceof win.OfflineAudioContext) {\n"
+        "              return v;\n"
+        "            }\n"
         "            return (typeof v === 'number' && v > 2) ? 2 : v;\n"
         "          } }), 'maxChannelCount').get;\n"
-        "          defGetter(adnProto, 'maxChannelCount', maxChGet, win);\n"
+        "          defGetter(adnProto, 'maxChannelCount', maxChGet, win, undefined, false, true);\n"
         "        }\n"
         "      }\n"
         "      if ('Notification' in win) {\n"
@@ -1233,7 +1370,7 @@ PT_JS_PATCH_UA_BODY("navProto", "winObj", "uaToken", "defGetter", "win")
         "      const defWinGetter = function(prop, getterFn) {\n"
         "        const own = winObj.getOwnPropertyDescriptor(win, prop);\n"
         "        const target = own ? win : protoTarget;\n"
-        "        defGetter(target, prop, getterFn, win);\n"
+        "        defGetter(target, prop, getterFn, win, undefined, true, false);\n"
         "      };\n"
         "      defWinGetter('devicePixelRatio', () => dpr);\n"
         "      defWinGetter('orientation', () => isLandscape() ? 90 : 0);\n"
@@ -1243,15 +1380,35 @@ PT_JS_PATCH_UA_BODY("navProto", "winObj", "uaToken", "defGetter", "win")
         "      defWinGetter('screenTop', () => 0);\n"
         "      defWinGetter('outerWidth', () => (win.innerWidth > 0) ? win.innerWidth : (isLandscape() ? landscapeW : portraitW));\n"
         "      defWinGetter('outerHeight', () => (win.innerHeight > 0) ? win.innerHeight : (isLandscape() ? landscapeH : portraitH));\n"
-        "      const ensureOnTouchProp = function(target, propName) {\n"
+        "      const ensureOnTouchProp = function(target, propName, handlerMap) {\n"
         "        if (!target || (propName in target)) return;\n"
+        "        const evName = propName.slice(2);\n"
         "        try {\n"
+        "          const checkTarget = function(recv) {\n"
+        "            if (recv !== win && win.EventTarget && !(recv instanceof win.EventTarget)) {\n"
+        "              throw new win.TypeError('Illegal invocation');\n"
+        "            }\n"
+        "          };\n"
         "          const getter = markNativeFn(winObj.getOwnPropertyDescriptor(({ get v() {\n"
-        "            return touchHandlerMap.has(this) ? touchHandlerMap.get(this) : null;\n"
+        "            checkTarget(this);\n"
+        "            const rec = handlerMap.get(this);\n"
+        "            return rec ? rec.fn : null;\n"
         "          } }), 'v').get, 'function get ' + propName + '() {\\n    [native code]\\n}', 'get ' + propName, winObj);\n"
         "          const setter = markNativeFn(winObj.getOwnPropertyDescriptor(({ set v(val) {\n"
-        "            if (typeof val === 'function') touchHandlerMap.set(this, val);\n"
-        "            else touchHandlerMap.delete(this);\n"
+        "            checkTarget(this);\n"
+        "            const prev = handlerMap.get(this);\n"
+        "            if (prev && typeof this.removeEventListener === 'function') {\n"
+        "              try { this.removeEventListener(evName, prev.wrapper); } catch (_) {}\n"
+        "            }\n"
+        "            if (typeof val === 'function') {\n"
+        "              const wrapper = function(ev) { return val.call(this, ev); };\n"
+        "              handlerMap.set(this, { fn: val, wrapper: wrapper });\n"
+        "              if (typeof this.addEventListener === 'function') {\n"
+        "                try { this.addEventListener(evName, wrapper); } catch (_) {}\n"
+        "              }\n"
+        "            } else {\n"
+        "              handlerMap.delete(this);\n"
+        "            }\n"
         "          } }), 'v').set, 'function set ' + propName + '() {\\n    [native code]\\n}', 'set ' + propName, winObj);\n"
         "          winObj.defineProperty(target, propName, { get: getter, set: setter, configurable: true, enumerable: true });\n"
         "        } catch (_) {}\n"
@@ -1259,10 +1416,11 @@ PT_JS_PATCH_UA_BODY("navProto", "winObj", "uaToken", "defGetter", "win")
         "      const touchProps = ['ontouchstart', 'ontouchmove', 'ontouchend', 'ontouchcancel'];\n"
         "      for (let ti = 0; ti < touchProps.length; ti++) {\n"
         "        const tp = touchProps[ti];\n"
-        "        if (win.Window && win.Window.prototype) ensureOnTouchProp(win.Window.prototype, tp);\n"
-        "        if (!(tp in win)) ensureOnTouchProp(win, tp);\n"
-        "        if (win.Document && win.Document.prototype) ensureOnTouchProp(win.Document.prototype, tp);\n"
-        "        if (win.HTMLElement && win.HTMLElement.prototype) ensureOnTouchProp(win.HTMLElement.prototype, tp);\n"
+        "        const touchHandlerMap = new WeakMap();\n"
+        "        if (win.Window && win.Window.prototype) ensureOnTouchProp(win.Window.prototype, tp, touchHandlerMap);\n"
+        "        if (!(tp in win)) ensureOnTouchProp(win, tp, touchHandlerMap);\n"
+        "        if (win.Document && win.Document.prototype) ensureOnTouchProp(win.Document.prototype, tp, touchHandlerMap);\n"
+        "        if (win.HTMLElement && win.HTMLElement.prototype) ensureOnTouchProp(win.HTMLElement.prototype, tp, touchHandlerMap);\n"
         "      }\n"
         "      if (typeof win.Touch !== 'function') {\n"
         "        const TouchCtor = function Touch(init) {\n"
@@ -1281,6 +1439,9 @@ PT_JS_PATCH_UA_BODY("navProto", "winObj", "uaToken", "defGetter", "win")
         "          this.force = opts.force || 0;\n"
         "        };\n"
         "        markNativeFn(TouchCtor, 'function Touch() {\\n    [native code]\\n}', 'Touch', winObj);\n"
+        "        if (win.Symbol && win.Symbol.toStringTag) {\n"
+        "          try { winObj.defineProperty(TouchCtor.prototype, win.Symbol.toStringTag, { value: 'Touch', configurable: true }); } catch (_) {}\n"
+        "        }\n"
         "        try { winObj.defineProperty(win, 'Touch', { value: TouchCtor, configurable: true, writable: true, enumerable: false }); } catch (_) { win.Touch = TouchCtor; }\n"
         "      }\n"
         "      if (typeof win.TouchList !== 'function') {\n"
@@ -1294,6 +1455,9 @@ PT_JS_PATCH_UA_BODY("navProto", "winObj", "uaToken", "defGetter", "win")
         "        } }).item, 'function item() {\\n    [native code]\\n}', 'item', winObj);\n"
         "        if (win.Symbol && win.Symbol.iterator && win.Array && win.Array.prototype[win.Symbol.iterator]) {\n"
         "          TouchListCtor.prototype[win.Symbol.iterator] = win.Array.prototype[win.Symbol.iterator];\n"
+        "        }\n"
+        "        if (win.Symbol && win.Symbol.toStringTag) {\n"
+        "          try { winObj.defineProperty(TouchListCtor.prototype, win.Symbol.toStringTag, { value: 'TouchList', configurable: true }); } catch (_) {}\n"
         "        }\n"
         "        markNativeFn(TouchListCtor, 'function TouchList() {\\n    [native code]\\n}', 'TouchList', winObj);\n"
         "        try { winObj.defineProperty(win, 'TouchList', { value: TouchListCtor, configurable: true, writable: true, enumerable: false }); } catch (_) { win.TouchList = TouchListCtor; }\n"
@@ -1332,7 +1496,10 @@ PT_JS_PATCH_UA_BODY("navProto", "winObj", "uaToken", "defGetter", "win")
         "        try {\n"
         "          if (BaseEvent && BaseEvent.prototype) {\n"
         "            TouchEventCtor.prototype = winObj.create(BaseEvent.prototype);\n"
-        "            TouchEventCtor.prototype.constructor = TouchEventCtor;\n"
+        "            winObj.defineProperty(TouchEventCtor.prototype, 'constructor', { value: TouchEventCtor, writable: true, enumerable: false, configurable: true });\n"
+        "          }\n"
+        "          if (win.Symbol && win.Symbol.toStringTag) {\n"
+        "            winObj.defineProperty(TouchEventCtor.prototype, win.Symbol.toStringTag, { value: 'TouchEvent', configurable: true });\n"
         "          }\n"
         "        } catch (_) {}\n"
         "        markNativeFn(TouchEventCtor, 'function TouchEvent() {\\n    [native code]\\n}', 'TouchEvent', winObj);\n"
@@ -1369,7 +1536,7 @@ PT_JS_PATCH_UA_BODY("navProto", "winObj", "uaToken", "defGetter", "win")
         "        const wrappedMatchMedia = ({ matchMedia(query) {\n"
         "          const sw = isLandscape() ? landscapeW : portraitW;\n"
         "          const sh = isLandscape() ? landscapeH : portraitH;\n"
-        "          const rw = rewriteMediaQuery(query, sw, sh);\n"
+        "          const rw = rewriteMediaQuery(query, sw, sh, dpr);\n"
         "          if (rw === null) return origMatchMedia.apply(this, arguments);\n"
         "          const mql = origMatchMedia.call(this, rw);\n"
         "          if (mql && typeof mql === 'object') mqlMediaMap.set(mql, String(query));\n"
@@ -1382,7 +1549,9 @@ PT_JS_PATCH_UA_BODY("navProto", "winObj", "uaToken", "defGetter", "win")
         "        const origCSSSupports = win.CSS.supports;\n"
         "        const compat13CSSPropRe = /^(?:aspect-ratio|container-type|container-name|container|accent-color|text-wrap|inset|inset-block|inset-inline|overscroll-behavior|content-visibility|contain-intrinsic-size|scroll-margin|scroll-padding|scrollbar-gutter|font-palette|view-transition-name|anchor-name|position-anchor)\\b/i;\n"
         "        const compat13CSSCondRe = /(?:(?:aspect-ratio|container-type|container-name|accent-color|text-wrap|overscroll-behavior|content-visibility)\\s*:|:(?:has|is|where)\\s*\\(|selector\\s*\\(|\\b(?:d|s|l)v[whib]\\b|\\b(?:color-mix|oklch|oklab|light-dark)\\s*\\(|\\bsubgrid\\b)/i;\n"
-        "        const wrappedCSSSupports = ({ supports(prop, value) {\n"
+        "        const wrappedCSSSupports = ({ supports(conditionText) {\n"
+        "          const prop = conditionText;\n"
+        "          const value = arguments[1];\n"
         "          if (typeof prop === 'string') {\n"
         "            const trimmed = prop.trim();\n"
         "            if (/^-webkit-(?:touch-callout|overflow-scrolling)\\b/i.test(trimmed)) {\n"
@@ -1491,6 +1660,7 @@ PT_JS_PATCH_OFFSCREEN_BODY("win.", "winObj", "compat13", "wrappedFns", "patchWeb
         "          try { nodeProto.replaceChild = wrappedReplaceChild; } catch (_) {}\n"
         "        }\n"
         "      }\n"
+        "      let iframeMO = null;\n"
         "      const elemProto = win.Element && win.Element.prototype;\n"
         "      if (elemProto) {\n"
         "        const elemMethods = ['append', 'prepend', 'after', 'before', 'replaceWith'];\n"
@@ -1551,6 +1721,56 @@ PT_JS_PATCH_OFFSCREEN_BODY("win.", "winObj", "compat13", "wrappedFns", "patchWeb
         "          } }), 'outerHTML').set;\n"
         "          markNativeFn(outerSetFn, 'function set outerHTML() {\\n    [native code]\\n}', 'set outerHTML', winObj);\n"
         "          try { winObj.defineProperty(elemProto, 'outerHTML', { get: outerDesc.get, set: outerSetFn, configurable: true, enumerable: outerDesc.enumerable }); } catch (_) {}\n"
+        "        }\n"
+        "        if (typeof elemProto.setHTMLUnsafe === 'function' && !wrappedFns.has(elemProto.setHTMLUnsafe)) {\n"
+        "          const origSetHTMLUnsafe = elemProto.setHTMLUnsafe;\n"
+        "          const wrappedSetHTMLUnsafe = ({ setHTMLUnsafe(html) {\n"
+        "            const res = origSetHTMLUnsafe.apply(this, arguments);\n"
+        "            patchSubtreeIframes(this);\n"
+        "            return res;\n"
+        "          } }).setHTMLUnsafe;\n"
+        "          markNativeFn(wrappedSetHTMLUnsafe, 'function setHTMLUnsafe() {\\n    [native code]\\n}', 'setHTMLUnsafe', winObj);\n"
+        "          try { elemProto.setHTMLUnsafe = wrappedSetHTMLUnsafe; } catch (_) {}\n"
+        "        }\n"
+        "        if (typeof elemProto.attachShadow === 'function' && !wrappedFns.has(elemProto.attachShadow)) {\n"
+        "          const origAttachShadow = elemProto.attachShadow;\n"
+        "          const wrappedAttachShadow = ({ attachShadow(init) {\n"
+        "            const sr = origAttachShadow.apply(this, arguments);\n"
+        "            try {\n"
+        "              if (sr) {\n"
+        "                patchSubtreeIframes(sr);\n"
+        "                if (iframeMO && typeof iframeMO.observe === 'function') {\n"
+        "                  iframeMO.observe(sr, { childList: true, subtree: true });\n"
+        "                }\n"
+        "              }\n"
+        "            } catch (_) {}\n"
+        "            return sr;\n"
+        "          } }).attachShadow;\n"
+        "          markNativeFn(wrappedAttachShadow, 'function attachShadow() {\\n    [native code]\\n}', 'attachShadow', winObj);\n"
+        "          try { elemProto.attachShadow = wrappedAttachShadow; } catch (_) {}\n"
+        "        }\n"
+        "      }\n"
+        "      const shadowProto = win.ShadowRoot && win.ShadowRoot.prototype;\n"
+        "      if (shadowProto) {\n"
+        "        const srInnerDesc = winObj.getOwnPropertyDescriptor(shadowProto, 'innerHTML');\n"
+        "        if (srInnerDesc && typeof srInnerDesc.set === 'function' && srInnerDesc.configurable !== false && !wrappedFns.has(srInnerDesc.set)) {\n"
+        "          const origSRInnerSet = srInnerDesc.set;\n"
+        "          const srInnerSetFn = winObj.getOwnPropertyDescriptor(({ set innerHTML(v) {\n"
+        "            origSRInnerSet.call(this, v);\n"
+        "            patchSubtreeIframes(this);\n"
+        "          } }), 'innerHTML').set;\n"
+        "          markNativeFn(srInnerSetFn, 'function set innerHTML() {\\n    [native code]\\n}', 'set innerHTML', winObj);\n"
+        "          try { winObj.defineProperty(shadowProto, 'innerHTML', { get: srInnerDesc.get, set: srInnerSetFn, configurable: true, enumerable: srInnerDesc.enumerable }); } catch (_) {}\n"
+        "        }\n"
+        "        if (typeof shadowProto.setHTMLUnsafe === 'function' && !wrappedFns.has(shadowProto.setHTMLUnsafe)) {\n"
+        "          const origSRSetHTML = shadowProto.setHTMLUnsafe;\n"
+        "          const wrappedSRSetHTML = ({ setHTMLUnsafe(html) {\n"
+        "            const res = origSRSetHTML.apply(this, arguments);\n"
+        "            patchSubtreeIframes(this);\n"
+        "            return res;\n"
+        "          } }).setHTMLUnsafe;\n"
+        "          markNativeFn(wrappedSRSetHTML, 'function setHTMLUnsafe() {\\n    [native code]\\n}', 'setHTMLUnsafe', winObj);\n"
+        "          try { shadowProto.setHTMLUnsafe = wrappedSRSetHTML; } catch (_) {}\n"
         "        }\n"
         "      }\n"
         "      if (docProto) {\n"
@@ -1672,7 +1892,7 @@ PT_JS_PATCH_OFFSCREEN_BODY("win.", "winObj", "compat13", "wrappedFns", "patchWeb
         "        const MO = win.MutationObserver || (typeof MutationObserver === 'function' ? MutationObserver : null);\n"
         "        const moDoc = win.document;\n"
         "        if (MO && moDoc && typeof moDoc.nodeType === 'number') {\n"
-        "          const iframeMO = new MO(function(mutations) {\n"
+        "          iframeMO = new MO(function(mutations) {\n"
         "            for (let mi = 0; mi < mutations.length; mi++) {\n"
         "              const added = mutations[mi].addedNodes;\n"
         "              if (!added) continue;\n"
@@ -2189,6 +2409,7 @@ PT_JS_PATCH_OFFSCREEN_BODY("win.", "winObj", "compat13", "wrappedFns", "patchWeb
         "            }\n"
         "          };\n"
         "          Wrapped.prototype = Orig.prototype;\n"
+        "          try { winObj.defineProperty(Orig.prototype, 'constructor', { value: Wrapped, writable: true, enumerable: false, configurable: true }); } catch (_) {}\n"
         "          try { winObj.setPrototypeOf(Wrapped, Orig); } catch (_) {}\n"
         "          markNativeFn(Wrapped, 'function ' + ctorName + '() {\\n    [native code]\\n}', ctorName, winObj);\n"
         "          try { win[ctorName] = Wrapped; } catch (_) {}\n"
@@ -2505,11 +2726,11 @@ NSString *ps_build_wk_geolocation_override_js(double lat,
     double effHAcc = fmax(1.0, isfinite(acc) ? acc : 6.5);
     double effVAcc = isfinite(vAcc) ? fmax(effHAcc + 0.8, vAcc) : (effHAcc * 1.48);
     NSString *envNonce = ps_wk_env_guard_nonce();
-    NSString *nonceKey = [NSString stringWithFormat:@"%@g", envNonce];
+    NSString *geoNonce = ps_wk_geo_channel_nonce();
     return [NSString stringWithFormat:
         @"%@\n"
         "(function(){\n"
-        "  const stateKey = %@;\n"
+        "  const geoChannelNonce = %@;\n"
         "  const envGuardNonce = %@;\n"
         "  const coordsData = {\n"
         "    latitude: %.8f,\n"
@@ -2520,56 +2741,79 @@ NSString *ps_build_wk_geolocation_override_js(double lat,
         "    heading: %@,\n"
         "    speed: %@\n"
         "  };\n"
+        "  const nav = (typeof navigator !== 'undefined') ? navigator : null;\n"
+        "  const geo = nav && nav.geolocation;\n"
+        "  if (!geo) return;\n"
+        "  try {\n"
+        "    if (typeof geo.clearWatch === 'function' && geo.clearWatch(geoChannelNonce, coordsData) === geoChannelNonce) {\n"
+        "      return;\n"
+        "    }\n"
+        "  } catch (_) {}\n"
+PT_JS_SUBSCRIPT_CLOAK_BODY("fnToStrMap", "fnProto", "envGuardNonce", "tagNative", "geoToStrWrapper")
         "  function makePos(c) {\n"
-        "    const cObj = {};\n"
+        "    const coordProto = (typeof GeolocationCoordinates !== 'undefined' && GeolocationCoordinates.prototype)\n"
+        "      ? GeolocationCoordinates.prototype : Object.prototype;\n"
+        "    const cObj = Object.create(coordProto);\n"
         "    for (const k of ['latitude','longitude','altitude','accuracy','altitudeAccuracy','heading','speed']) {\n"
         "      const val = c[k];\n"
-        "      Object.defineProperty(cObj, k, { get: () => val, enumerable: true, configurable: true });\n"
+        "      const cGet = tagNative(Object.getOwnPropertyDescriptor(({ get [k]() { return val; } }), k).get, 'get ' + k);\n"
+        "      Object.defineProperty(cObj, k, { get: cGet, enumerable: true, configurable: true });\n"
         "    }\n"
-        "    if (typeof Symbol === 'function' && Symbol.toStringTag) {\n"
+        "    const cToJSON = tagNative(({ toJSON() {\n"
+        "      return {\n"
+        "        latitude: c.latitude, longitude: c.longitude, altitude: c.altitude,\n"
+        "        accuracy: c.accuracy, altitudeAccuracy: c.altitudeAccuracy,\n"
+        "        heading: c.heading, speed: c.speed\n"
+        "      };\n"
+        "    } }).toJSON, 'toJSON');\n"
+        "    Object.defineProperty(cObj, 'toJSON', {\n"
+        "      value: cToJSON,\n"
+        "      enumerable: false, configurable: true, writable: true\n"
+        "    });\n"
+        "    if (coordProto === Object.prototype && typeof Symbol === 'function' && Symbol.toStringTag) {\n"
         "      Object.defineProperty(cObj, Symbol.toStringTag, { value: 'GeolocationCoordinates', configurable: true });\n"
         "    }\n"
         "    const ts = Date.now();\n"
-        "    const pObj = {};\n"
-        "    Object.defineProperty(pObj, 'coords', { get: () => cObj, enumerable: true, configurable: true });\n"
-        "    Object.defineProperty(pObj, 'timestamp', { get: () => ts, enumerable: true, configurable: true });\n"
-        "    if (typeof Symbol === 'function' && Symbol.toStringTag) {\n"
+        "    const posProto = (typeof GeolocationPosition !== 'undefined' && GeolocationPosition.prototype)\n"
+        "      ? GeolocationPosition.prototype : Object.prototype;\n"
+        "    const pObj = Object.create(posProto);\n"
+        "    const pCoordsGet = tagNative(Object.getOwnPropertyDescriptor(({ get coords() { return cObj; } }), 'coords').get, 'get coords');\n"
+        "    const pTsGet = tagNative(Object.getOwnPropertyDescriptor(({ get timestamp() { return ts; } }), 'timestamp').get, 'get timestamp');\n"
+        "    const pToJSON = tagNative(({ toJSON() { return { coords: cObj.toJSON(), timestamp: ts }; } }).toJSON, 'toJSON');\n"
+        "    Object.defineProperty(pObj, 'coords', { get: pCoordsGet, enumerable: true, configurable: true });\n"
+        "    Object.defineProperty(pObj, 'timestamp', { get: pTsGet, enumerable: true, configurable: true });\n"
+        "    Object.defineProperty(pObj, 'toJSON', {\n"
+        "      value: pToJSON,\n"
+        "      enumerable: false, configurable: true, writable: true\n"
+        "    });\n"
+        "    if (posProto === Object.prototype && typeof Symbol === 'function' && Symbol.toStringTag) {\n"
         "      Object.defineProperty(pObj, Symbol.toStringTag, { value: 'GeolocationPosition', configurable: true });\n"
         "    }\n"
         "    return pObj;\n"
         "  }\n"
-        "  let st = globalThis[stateKey];\n"
-        "  if (!st) {\n"
-        "    st = { coords: coordsData, watches: new Map(), nextWatchId: 1 };\n"
-        "    try {\n"
-        "      Object.defineProperty(globalThis, stateKey, {\n"
-        "        value: st, enumerable: false, configurable: true, writable: true\n"
-        "      });\n"
-        "    } catch (_) { globalThis[stateKey] = st; }\n"
-        "  } else {\n"
-        "    st.coords = coordsData;\n"
-        "    st.watches.forEach((cb) => {\n"
-        "      try { cb(makePos(st.coords)); } catch (_) {}\n"
-        "    });\n"
-        "    return;\n"
-        "  }\n"
-        "  const nav = (typeof navigator !== 'undefined') ? navigator : null;\n"
-        "  const geo = nav && nav.geolocation;\n"
-        "  if (!geo) return;\n"
-PT_JS_SUBSCRIPT_CLOAK_BODY("fnToStrMap", "fnProto", "envGuardNonce", "tagNative", "geoToStrWrapper")
+        "  const st = { coords: coordsData, watches: new Map(), nextWatchId: 1 };\n"
         "  function natDelay() { return 45 + Math.floor(Math.random() * 115); }\n"
-        "  const patchedGet = tagNative(({ getCurrentPosition(ok, err) {\n"
+        "  const patchedGet = tagNative(({ getCurrentPosition(ok) {\n"
         "    if (typeof ok === 'function') setTimeout(() => ok(makePos(st.coords)), natDelay());\n"
         "  } }).getCurrentPosition, 'getCurrentPosition');\n"
-        "  const patchedWatch = tagNative(({ watchPosition(ok, err) {\n"
+        "  const patchedWatch = tagNative(({ watchPosition(ok) {\n"
         "    const id = st.nextWatchId++;\n"
         "    if (typeof ok === 'function') {\n"
         "      st.watches.set(id, ok);\n"
-        "      setTimeout(() => ok(makePos(st.coords)), natDelay());\n"
+        "      setTimeout(() => { if (st.watches.has(id)) ok(makePos(st.coords)); }, natDelay());\n"
         "    }\n"
         "    return id;\n"
         "  } }).watchPosition, 'watchPosition');\n"
-        "  const patchedClear = tagNative(({ clearWatch(id) { st.watches.delete(id); } }).clearWatch, 'clearWatch');\n"
+        "  const patchedClear = tagNative(({ clearWatch(id) {\n"
+        "    if (id === geoChannelNonce && arguments.length >= 2 && arguments[1] && typeof arguments[1] === 'object') {\n"
+        "      st.coords = arguments[1];\n"
+        "      st.watches.forEach((cb) => {\n"
+        "        try { cb(makePos(st.coords)); } catch (_) {}\n"
+        "      });\n"
+        "      return geoChannelNonce;\n"
+        "    }\n"
+        "    st.watches.delete(id);\n"
+        "  } }).clearWatch, 'clearWatch');\n"
         "  const geoProto = (typeof Geolocation !== 'undefined' && Geolocation.prototype)\n"
         "    ? Geolocation.prototype\n"
         "    : Object.getPrototypeOf(geo);\n"
@@ -2581,7 +2825,7 @@ PT_JS_SUBSCRIPT_CLOAK_BODY("fnToStrMap", "fnProto", "envGuardNonce", "tagNative"
         "  });\n"
         "})();",
         kPSWKGeoScriptMarker,
-        ps_js_quote_nsstring(nonceKey),
+        ps_js_quote_nsstring(geoNonce),
         ps_js_quote_nsstring(envNonce),
         lat,
         lon,

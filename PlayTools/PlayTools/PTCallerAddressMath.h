@@ -177,6 +177,7 @@ PT_INTERNAL_VISIBILITY bool pt_is_nonsensitive_app_or_tmp_path(const char *norm_
 PT_INTERNAL_VISIBILITY void pt_enter_internal_scope(void);
 PT_INTERNAL_VISIBILITY void pt_leave_internal_scope(void);
 PT_INTERNAL_VISIBILITY bool pt_is_in_internal_scope(void);
+PT_INTERNAL_VISIBILITY int32_t pt_infer_host_apple_gpu_family(void);
 
 PT_INTERNAL_VISIBILITY bool pt_classify_bounded_frame_kinds_ex(const uint8_t *frame_kinds, size_t count,
                                                                bool initial_seen_wrapper, bool *out_cacheable_3frame);

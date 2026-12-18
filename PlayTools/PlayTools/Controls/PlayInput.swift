@@ -41,7 +41,7 @@ final class PlayInput: Sendable {
             }
         }
         mode.initialize()
-        if !PTSafeMode.isActive {
+        if !PTSafeMode.isActive && !PlaySettings.shared.strictEmulationMode {
             PTSyntheticInput.shared.start()
         }
     }

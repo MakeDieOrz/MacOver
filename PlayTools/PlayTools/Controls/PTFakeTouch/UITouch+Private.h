@@ -20,6 +20,11 @@
 - (void)_setLocationInWindow:(CGPoint)location resetPrevious:(BOOL)resetPrevious;
 - (void)_setIsFirstTouchForView:(BOOL)firstTouchForView;
 - (void)_setIsTapToClick:(BOOL)isTapToClick;
+- (void)_setType:(NSInteger)touchType;
+- (void)_setPathIndex:(uint8_t)pathIndex;
+- (void)_setPathIdentity:(uint8_t)pathIdentity;
+- (void)_setMajorRadius:(CGFloat)majorRadius;
+- (void)_setMajorRadiusTolerance:(CGFloat)tolerance;
 
 - (void)_setHidEvent:(IOHIDEventRef)event;
 

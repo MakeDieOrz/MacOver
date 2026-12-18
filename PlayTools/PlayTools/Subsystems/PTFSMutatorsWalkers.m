@@ -71,10 +71,15 @@ int pt_fs_prepare_statfs_path_with_caller(const char *path,
                                           const void *caller,
                                           char *vbuf,
                                           size_t vbuf_size,
-                                          const char **out_resolved) {
+                                          const char **out_resolved,
+                                          BOOL *out_is_synth_sysver) {
+    if (out_is_synth_sysver != NULL) {
+        *out_is_synth_sysver = NO;
+    }
     int is_sys_caller = -1;
     const char *resolved = path;
-    pt_fs_path_disposition_t disp = pt_prepare_fs_path_cached_caller(path, caller, vbuf, vbuf_size, &resolved, &is_sys_caller);
+    pt_fs_path_disposition_t disp = pt_prepare_fs_path_at_cached_caller(
+        AT_FDCWD, path, caller, vbuf, vbuf_size, &resolved, &is_sys_caller, YES);
     if (disp == PT_FS_PATH_HIDDEN) {
         errno = ENOENT;
         return -1;
@@ -82,6 +87,16 @@ int pt_fs_prepare_statfs_path_with_caller(const char *path,
     if (disp == PT_FS_PATH_VIRTUAL_ANCESTOR) {
         pt_ensure_data_container_map();
         resolved = (s_real_data_container_len > 0) ? s_real_data_container_dir : "/private/var";
+    } else if (pt_is_bypass_enabled()) {
+        if (is_sys_caller < 0) {
+            is_sys_caller = pt_is_effective_system_or_playtools_caller(caller) ? 1 : 0;
+        }
+        if (is_sys_caller == 0 && resolved != NULL && pt_is_synth_system_version_path(resolved)) {
+            if (out_is_synth_sysver != NULL) {
+                *out_is_synth_sysver = YES;
+            }
+            resolved = "/";
+        }
     }
     if (out_resolved != NULL) {
         *out_resolved = resolved;
@@ -215,7 +230,7 @@ static int pt_statvfs(const char * restrict path, struct statvfs * restrict buf)
     int is_sys_caller = -1;
     char vbuf[PATH_MAX];
     const char *resolved = NULL;
-    pt_fs_path_disposition_t disp = pt_prepare_fs_path_cached_caller(path, caller, vbuf, sizeof(vbuf), &resolved, &is_sys_caller);
+    pt_fs_path_disposition_t disp = pt_prepare_fs_path_cached_caller_ro(path, caller, vbuf, sizeof(vbuf), &resolved, &is_sys_caller);
     if (disp == PT_FS_PATH_HIDDEN) {
         errno = ENOENT;
         return -1;
@@ -231,8 +246,14 @@ static int pt_statvfs(const char * restrict path, struct statvfs * restrict buf)
         }
         if (is_sys_caller == 0) {
             struct statfs sf;
-            if (statfs(resolved, &sf) == 0) {
+            if (pt_is_synth_system_version_path(resolved)) {
+                (void)statvfs("/", buf);
+            }
+            if (statfs(pt_is_synth_system_version_path(resolved) ? "/" : resolved, &sf) == 0) {
                 pt_sanitize_statfs_entry(&sf, caller, &is_sys_caller);
+                if (pt_is_synth_system_version_path(resolved)) {
+                    sf.f_flags |= (uint32_t)(MNT_RDONLY | MNT_ROOTFS);
+                }
                 pt_align_statvfs_with_statfs(buf, &sf);
             }
         }
@@ -250,6 +271,20 @@ static int pt_fstatvfs(int fd, struct statvfs *buf) {
     if (ret == 0 && buf != NULL && pt_is_bypass_enabled() &&
         !pt_is_effective_system_or_playtools_caller(caller)) {
         struct statfs sf;
+        struct stat fst;
+        int saved_errno = errno;
+        if (fstat(fd, &fst) == 0 && pt_is_synth_system_version_stat(fst.st_dev, fst.st_ino)) {
+            (void)statvfs("/", buf);
+            if (statfs("/", &sf) == 0) {
+                int is_sys = 0;
+                pt_sanitize_statfs_entry(&sf, caller, &is_sys);
+                sf.f_flags |= (uint32_t)(MNT_RDONLY | MNT_ROOTFS);
+                pt_align_statvfs_with_statfs(buf, &sf);
+            }
+            errno = saved_errno;
+            return 0;
+        }
+        errno = saved_errno;
         if (fstatfs(fd, &sf) == 0) {
             int is_sys = 0;
             pt_sanitize_statfs_entry(&sf, caller, &is_sys);
@@ -538,6 +573,9 @@ static BOOL pt_ftw_prepare_entry(pt_ftw_tls_ctx_t *ctx,
     }
     if (fpath != NULL && ctx->is_sys_caller == 0) {
         virt = pt_virtualize_path_for_app(fpath, vout, vout_size, YES);
+        if (virt == NULL) {
+            virt = fpath;
+        }
     }
     *out_virt = virt;
     *out_sb = res_sb;
@@ -646,9 +684,6 @@ typedef struct {
     int is_sys_caller;
     BOOL use_private_prefix;
     int (*orig_compar)(const FTSENT **, const FTSENT **);
-#ifdef __BLOCKS__
-    int (^orig_compar_b)(const FTSENT **, const FTSENT **);
-#endif
     FTSENT *cur_ent;
     char *orig_cur_path;
     char *orig_cur_accpath;
@@ -683,8 +718,9 @@ static void pt_fts_prepare_compar_ent(FTSENT *ent,
     }
     if (ent->fts_path != NULL && ent->fts_path[0] == '/') {
         const char *vp = pt_virtualize_path_for_app(ent->fts_path, vbuf, vbuf_size, use_private_prefix);
-        if (vp != ent->fts_path) {
+        if (vp != NULL && vp != ent->fts_path) {
             ent->fts_path = (char *)vp;
+            ent->fts_pathlen = (__typeof__(ent->fts_pathlen))strlen(vp);
         }
     }
     if (ent->fts_accpath != NULL && ent->fts_accpath[0] == '/') {
@@ -705,8 +741,10 @@ static int pt_fts_compar_invoke(const FTSENT **pa,
     FTSENT *b = (pb != NULL) ? (FTSENT *)*pb : NULL;
     char *orig_ap = a ? a->fts_path : NULL;
     char *orig_aa = a ? a->fts_accpath : NULL;
+    __typeof__(a->fts_pathlen) orig_aplen = a ? a->fts_pathlen : 0;
     char *orig_bp = b ? b->fts_path : NULL;
     char *orig_ba = b ? b->fts_accpath : NULL;
+    __typeof__(b->fts_pathlen) orig_bplen = b ? b->fts_pathlen : 0;
     char va[PATH_MAX], vb[PATH_MAX];
     pt_fts_prepare_compar_ent(a, va, sizeof(va), caller, use_private_prefix);
     pt_fts_prepare_compar_ent(b, vb, sizeof(vb), caller, use_private_prefix);
@@ -724,10 +762,12 @@ static int pt_fts_compar_invoke(const FTSENT **pa,
     if (a != NULL) {
         a->fts_path = orig_ap;
         a->fts_accpath = orig_aa;
+        a->fts_pathlen = orig_aplen;
     }
     if (b != NULL) {
         b->fts_path = orig_bp;
         b->fts_accpath = orig_ba;
+        b->fts_pathlen = orig_bplen;
     }
     return cmp;
 }
@@ -902,11 +942,6 @@ static FTS *pt_fts_open_common(char * const *path_argv,
             state->use_private_prefix = use_priv;
             state->orig_compar = compar;
             strlcpy(state->start_cwd, start_cwd, sizeof(state->start_cwd));
-#ifdef __BLOCKS__
-            if (use_block && compar_b != nil) {
-                state->orig_compar_b = [compar_b copy];
-            }
-#endif
             os_unfair_lock_lock(&s_fts_states_lock);
             if (s_fts_states == NULL) {
                 s_fts_states = CFDictionaryCreateMutable(kCFAllocatorDefault, 0, NULL, NULL);
@@ -951,9 +986,6 @@ static FTSENT *pt_fts_read(FTS *ftsp) {
         .caller = state->caller,
         .use_private_prefix = state->use_private_prefix,
         .compar = state->orig_compar,
-#ifdef __BLOCKS__
-        .compar_b = state->orig_compar_b,
-#endif
         .prev = tls_pt_fts_compar,
     };
     tls_pt_fts_compar = &cctx;
@@ -1020,7 +1052,20 @@ static FTSENT *pt_fts_children(FTS *ftsp, int instr) {
         pt_fts_restore_cur(state);
         pt_fts_restore_children(state);
     }
+    pt_fts_compar_tls_ctx_t cctx = {0};
+    BOOL pushed_compar = NO;
+    if (state != NULL && pt_is_bypass_enabled()) {
+        cctx.caller = state->caller;
+        cctx.use_private_prefix = state->use_private_prefix;
+        cctx.compar = state->orig_compar;
+        cctx.prev = tls_pt_fts_compar;
+        tls_pt_fts_compar = &cctx;
+        pushed_compar = YES;
+    }
     FTSENT *head = fts_children(ftsp, instr);
+    if (pushed_compar) {
+        tls_pt_fts_compar = cctx.prev;
+    }
     if (head == NULL || state == NULL || !pt_is_bypass_enabled() || state->is_sys_caller == 1) {
         return head;
     }
@@ -1150,9 +1195,6 @@ static int pt_fts_close(FTS *ftsp) {
         if (state != NULL) {
             pt_fts_restore_cur(state);
             pt_fts_restore_children(state);
-#ifdef __BLOCKS__
-            state->orig_compar_b = nil;
-#endif
             free(state);
         }
     }
@@ -1182,7 +1224,7 @@ static int pt_filter_and_virtualize_glob(glob_t *pglob,
         }
         char vout[PATH_MAX];
         const char *virt = pt_virtualize_path_for_app(entry, vout, sizeof(vout), YES);
-        if (virt != entry) {
+        if (virt != NULL && virt != entry) {
             char *vdup = strdup(virt);
             if (vdup != NULL) {
                 free(entry);
@@ -1230,6 +1272,9 @@ static int pt_glob_err_trampoline(const char *epath, int eerrno) {
     const char *virt = epath;
     if (epath != NULL && ctx->is_sys_caller == 0) {
         virt = pt_virtualize_path_for_app(epath, vout, sizeof(vout), YES);
+        if (virt == NULL) {
+            virt = epath;
+        }
     }
     return ctx->errfunc(virt, eerrno);
 }
@@ -1274,7 +1319,7 @@ static int pt_glob_common(const char * __restrict pattern,
                   }
                   char vout[PATH_MAX];
                   const char *virt = (epath != NULL) ? pt_virtualize_path_for_app(epath, vout, sizeof(vout), YES) : epath;
-                  return errblk(virt, eerrno);
+                  return errblk(virt != NULL ? virt : epath, eerrno);
               }
             : errblk;
         rc = glob_b(resolved_pattern, flags, wrapped_blk, pglob);
@@ -1388,7 +1433,7 @@ __attribute__((visibility("hidden")))
 ssize_t pt_fs_getxattr_with_caller(const char *path, const char *name, void *value, size_t size, u_int32_t position, int options, const void *caller) {
     int is_sys = -1;
     char vbuf[PATH_MAX];
-    pt_fs_path_disposition_t disp = pt_prepare_fs_path_cached_caller(path, caller, vbuf, sizeof(vbuf), &path, &is_sys);
+    pt_fs_path_disposition_t disp = pt_prepare_fs_path_cached_caller_ro(path, caller, vbuf, sizeof(vbuf), &path, &is_sys);
     if (disp == PT_FS_PATH_HIDDEN) {
         errno = ENOENT;
         return -1;
@@ -1507,7 +1552,7 @@ __attribute__((visibility("hidden")))
 ssize_t pt_fs_listxattr_with_caller(const char *path, char *namebuff, size_t size, int options, const void *caller) {
     int is_sys = -1;
     char vbuf[PATH_MAX];
-    pt_fs_path_disposition_t disp = pt_prepare_fs_path_cached_caller(path, caller, vbuf, sizeof(vbuf), &path, &is_sys);
+    pt_fs_path_disposition_t disp = pt_prepare_fs_path_cached_caller_ro(path, caller, vbuf, sizeof(vbuf), &path, &is_sys);
     if (disp == PT_FS_PATH_HIDDEN) {
         errno = ENOENT;
         return -1;
@@ -1555,23 +1600,88 @@ static int pt_fremovexattr(int fd, const char *name, int options) {
     return fremovexattr(fd, name, options);
 }
 
+static int pt_lookup_path_dpclass_for_copy(int dirfd, const char *path, const void *caller) {
+    if (path == NULL || !pt_is_bypass_enabled() || pt_is_effective_system_or_playtools_caller(caller)) {
+        return 0;
+    }
+    struct stat st;
+    int saved_errno = errno;
+    int rc = (dirfd == AT_FDCWD) ? stat(path, &st) : fstatat(dirfd, path, &st, 0);
+    errno = saved_errno;
+    return (rc == 0) ? pt_lookup_stat_dpclass(st.st_dev, st.st_ino) : 0;
+}
+
+static void pt_propagate_dpclass_to_dst(int dst_dirfd, const char *dst_path, int dp, const void *caller) {
+    if (dp <= 0 || dst_path == NULL || !pt_is_bypass_enabled() || pt_is_effective_system_or_playtools_caller(caller)) {
+        return;
+    }
+    struct stat st;
+    int saved_errno = errno;
+    int rc = (dst_dirfd == AT_FDCWD) ? stat(dst_path, &st) : fstatat(dst_dirfd, dst_path, &st, 0);
+    if (rc == 0) {
+        pt_record_stat_dpclass(st.st_dev, st.st_ino, dp);
+    }
+    errno = saved_errno;
+}
+
+static int pt_prepare_ro_src_or_errno(int dirfd,
+                                      const char *raw_src,
+                                      const void *caller,
+                                      char *vbuf,
+                                      size_t vbuf_size,
+                                      const char **out_resolved,
+                                      int ancestor_errno) {
+    pt_fs_path_disposition_t disp = (dirfd == AT_FDCWD)
+        ? pt_prepare_fs_path_ro(raw_src, caller, vbuf, vbuf_size, out_resolved)
+        : pt_prepare_fs_path_at_ro(dirfd, raw_src, caller, vbuf, vbuf_size, out_resolved);
+    if (disp == PT_FS_PATH_HIDDEN) {
+        errno = ENOENT;
+        return -1;
+    }
+    if (disp == PT_FS_PATH_VIRTUAL_ANCESTOR) {
+        errno = ancestor_errno;
+        return -1;
+    }
+    return 0;
+}
+
 static int pt_copyfile(const char *from, const char *to, copyfile_state_t state, copyfile_flags_t flags) {
     char vbuf1[PATH_MAX];
     char vbuf2[PATH_MAX];
     const void *caller = __builtin_return_address(0);
     if (from != NULL &&
-        !pt_prepare_fs_path_for_modify(AT_FDCWD, from, caller, vbuf1, sizeof(vbuf1), &from, EACCES)) {
+        pt_prepare_ro_src_or_errno(AT_FDCWD, from, caller, vbuf1, sizeof(vbuf1), &from, EACCES) != 0) {
         return -1;
     }
     if (to != NULL &&
         !pt_prepare_fs_path_for_modify(AT_FDCWD, to, caller, vbuf2, sizeof(vbuf2), &to, EACCES)) {
         return -1;
     }
-    return copyfile(from, to, state, flags);
+    int src_dp = pt_lookup_path_dpclass_for_copy(AT_FDCWD, from, caller);
+    int ret = copyfile(from, to, state, flags);
+    if (ret == 0 && src_dp > 0) {
+        pt_propagate_dpclass_to_dst(AT_FDCWD, to, src_dp, caller);
+    }
+    return ret;
 }
 
-PT_FS_MODIFY_2PATH_HOOK(pt_clonefile, clonefile, AT_FDCWD, src, AT_FDCWD, dst, NO,
-                        (const char *src, const char *dst, uint32_t flags), (pt_rp1, pt_rp2, flags))
+static int pt_clonefile(const char *src, const char *dst, uint32_t flags) {
+    char vbuf1[PATH_MAX];
+    char vbuf2[PATH_MAX];
+    const void *caller = __builtin_return_address(0);
+    if (pt_prepare_ro_src_or_errno(AT_FDCWD, src, caller, vbuf1, sizeof(vbuf1), &src, EPERM) != 0) {
+        return -1;
+    }
+    if (!pt_prepare_fs_path_for_modify(AT_FDCWD, dst, caller, vbuf2, sizeof(vbuf2), &dst, EACCES)) {
+        return -1;
+    }
+    int src_dp = pt_lookup_path_dpclass_for_copy(AT_FDCWD, src, caller);
+    int ret = clonefile(src, dst, flags);
+    if (ret == 0 && src_dp > 0) {
+        pt_propagate_dpclass_to_dst(AT_FDCWD, dst, src_dp, caller);
+    }
+    return ret;
+}
 
 __attribute__((visibility("hidden")))
 int pt_fs_clonefileat_with_caller(int src_dirfd,
@@ -1595,19 +1705,18 @@ int pt_fs_clonefileat_with_caller(int src_dirfd,
     }
     char vbuf1[PATH_MAX];
     char vbuf2[PATH_MAX];
-    pt_fs_path_disposition_t disp_src = pt_prepare_fs_path_at(src_dirfd, src, caller, vbuf1, sizeof(vbuf1), &src);
-    if (disp_src == PT_FS_PATH_HIDDEN) {
-        errno = ENOENT;
-        return -1;
-    }
-    if (disp_src == PT_FS_PATH_VIRTUAL_ANCESTOR) {
-        errno = EPERM;
+    if (pt_prepare_ro_src_or_errno(src_dirfd, src, caller, vbuf1, sizeof(vbuf1), &src, EPERM) != 0) {
         return -1;
     }
     if (!pt_prepare_fs_path_for_modify(dst_dirfd, dst, caller, vbuf2, sizeof(vbuf2), &dst, EACCES)) {
         return -1;
     }
-    return clonefileat(src_dirfd, src, dst_dirfd, dst, flags);
+    int src_dp = pt_lookup_path_dpclass_for_copy(src_dirfd, src, caller);
+    int ret = clonefileat(src_dirfd, src, dst_dirfd, dst, flags);
+    if (ret == 0 && src_dp > 0) {
+        pt_propagate_dpclass_to_dst(dst_dirfd, dst, src_dp, caller);
+    }
+    return ret;
 }
 
 static int pt_clonefileat(int src_dirfd, const char *src, int dst_dirfd, const char *dst, uint32_t flags) {
@@ -1635,7 +1744,20 @@ int pt_fs_fclonefileat_with_caller(int src_fd, int dst_dirfd, const char *dst, u
     if (!pt_prepare_fs_path_for_modify(dst_dirfd, dst, caller, vbuf, sizeof(vbuf), &dst, EACCES)) {
         return -1;
     }
-    return pt_orig_fclonefileat(src_fd, dst_dirfd, dst, flags);
+    int ret = pt_orig_fclonefileat(src_fd, dst_dirfd, dst, flags);
+    if (ret == 0 && dst != NULL && pt_is_bypass_enabled() &&
+        !pt_is_effective_system_or_playtools_caller(caller)) {
+        int src_dp = pt_lookup_fd_dpclass(src_fd);
+        if (src_dp > 0) {
+            struct stat dst_st;
+            int saved_errno = errno;
+            if (fstatat(dst_dirfd, dst, &dst_st, AT_SYMLINK_NOFOLLOW) == 0) {
+                pt_record_stat_dpclass(dst_st.st_dev, dst_st.st_ino, src_dp);
+            }
+            errno = saved_errno;
+        }
+    }
+    return ret;
 }
 
 static int pt_fclonefileat(int src_fd, int dst_dirfd, const char *dst, uint32_t flags) {

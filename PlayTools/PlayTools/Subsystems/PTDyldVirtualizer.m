@@ -47,9 +47,6 @@ __attribute__((visibility("hidden"))) BOOL pt_is_hidden_objc_class(const char *n
             }
             break;
         case 'N': {
-            if (strcmp(name, "NSMenuToolbarItem") == 0) {
-                return NO;
-            }
             static const char *const kNSPrefixes[] = {
                 "NSApplication", "NSWindow", "NSView", "NSMenu", "NSPanel", "NSWorkspace",
                 "NSRunningApplication", "NSScreen", "NSEvent", "NSPasteboard", "NSCursor",
@@ -298,25 +295,24 @@ __attribute__((visibility("hidden"))) void pt_dyld_bump_generation(void) {
     atomic_fetch_add_explicit(&s_dyld_generation, 1ULL, memory_order_acq_rel);
 }
 
-static void pt_dyld_vtable_refresh_locked(void) {
+static void pt_dyld_vtable_ensure_fresh(void) {
     BOOL cb_ready = atomic_load_explicit(&s_dyld_master_callbacks_ready, memory_order_acquire);
     uint64_t cur_gen = atomic_load_explicit(&s_dyld_generation, memory_order_acquire);
     uint64_t cur_reg_gen = pt_dyld_vtable_reg_tag();
+    uint32_t cur_real = _dyld_image_count();
+
+    os_unfair_lock_lock(&s_dyld_vtable.lock);
     BOOL has_table = (s_dyld_vtable.virtual_to_real != NULL ||
                       atomic_load_explicit(&s_dyld_vtable_using_static, memory_order_relaxed));
     if (has_table &&
         s_dyld_vtable.generation == cur_gen &&
         s_dyld_vtable.reg_generation == cur_reg_gen &&
-        cb_ready) {
+        (cb_ready || cur_real == s_dyld_vtable.real_count)) {
+        os_unfair_lock_unlock(&s_dyld_vtable.lock);
         return;
     }
-    uint32_t cur_real = _dyld_image_count();
-    if (has_table &&
-        s_dyld_vtable.generation == cur_gen &&
-        s_dyld_vtable.reg_generation == cur_reg_gen &&
-        cur_real == s_dyld_vtable.real_count) {
-        return;
-    }
+    os_unfair_lock_unlock(&s_dyld_vtable.lock);
+
     uint32_t *new_map = (cur_real > 0) ? (uint32_t *)malloc((size_t)cur_real * sizeof(uint32_t)) : NULL;
     if (cur_real > 0 && new_map == NULL) {
         return;
@@ -331,10 +327,27 @@ static void pt_dyld_vtable_refresh_locked(void) {
         }
         new_map[vcount++] = i;
     }
+
+    uint32_t *old_map = NULL;
+    os_unfair_lock_lock(&s_dyld_vtable.lock);
+    BOOL cb_now = atomic_load_explicit(&s_dyld_master_callbacks_ready, memory_order_acquire);
+    uint64_t gen_now = atomic_load_explicit(&s_dyld_generation, memory_order_acquire);
+    uint64_t reg_now = pt_dyld_vtable_reg_tag();
+    BOOL has_now = (s_dyld_vtable.virtual_to_real != NULL ||
+                    atomic_load_explicit(&s_dyld_vtable_using_static, memory_order_relaxed));
+    if (has_now &&
+        s_dyld_vtable.generation == gen_now &&
+        s_dyld_vtable.reg_generation == reg_now &&
+        (cb_now || _dyld_image_count() == s_dyld_vtable.real_count)) {
+        os_unfair_lock_unlock(&s_dyld_vtable.lock);
+        free(new_map);
+        return;
+    }
+
     uint64_t cur_seq = atomic_load_explicit(&s_dyld_vtable_seq, memory_order_relaxed);
     uint64_t odd_seq = (cur_seq + 1ULL) | 1ULL;
     atomic_store_explicit(&s_dyld_vtable_seq, odd_seq, memory_order_release);
-    atomic_thread_fence(memory_order_release);
+    atomic_thread_fence(memory_order_seq_cst);
     if (vcount <= PT_DYLD_VTABLE_STATIC_CAP) {
         if (vcount > 0 && new_map != NULL) {
             for (uint32_t i = 0; i < vcount; i++) {
@@ -351,12 +364,14 @@ static void pt_dyld_vtable_refresh_locked(void) {
     atomic_thread_fence(memory_order_release);
     atomic_store_explicit(&s_dyld_vtable_seq, odd_seq + 1ULL, memory_order_release);
 
-    free(s_dyld_vtable.virtual_to_real);
+    old_map = s_dyld_vtable.virtual_to_real;
     s_dyld_vtable.virtual_to_real = new_map;
     s_dyld_vtable.real_count = cur_real;
     s_dyld_vtable.virtual_count = vcount;
     s_dyld_vtable.generation = cur_gen;
     s_dyld_vtable.reg_generation = cur_reg_gen;
+    os_unfair_lock_unlock(&s_dyld_vtable.lock);
+    free(old_map);
 }
 
 static BOOL pt_dyld_vtable_try_fast_read(BOOL need_idx,
@@ -404,8 +419,8 @@ __attribute__((visibility("hidden"))) uint32_t pt_dyld_virtual_count(void) {
     if (pt_dyld_vtable_try_fast_read(NO, 0U, &vcount, NULL)) {
         return vcount;
     }
+    pt_dyld_vtable_ensure_fresh();
     os_unfair_lock_lock(&s_dyld_vtable.lock);
-    pt_dyld_vtable_refresh_locked();
     vcount = s_dyld_vtable.virtual_count;
     os_unfair_lock_unlock(&s_dyld_vtable.lock);
     return vcount;
@@ -425,8 +440,8 @@ __attribute__((visibility("hidden"))) BOOL pt_dyld_virtual_to_real_index(uint32_
             return NO;
         }
     }
+    pt_dyld_vtable_ensure_fresh();
     os_unfair_lock_lock(&s_dyld_vtable.lock);
-    pt_dyld_vtable_refresh_locked();
     BOOL valid = (virtual_idx < s_dyld_vtable.virtual_count && s_dyld_vtable.virtual_to_real != NULL);
     if (valid && out_real_idx != NULL) {
         *out_real_idx = s_dyld_vtable.virtual_to_real[virtual_idx];
@@ -1388,7 +1403,7 @@ static int pt_dyld_get_active_platform(void) {
 
 extern uint32_t dyld_get_base_platform(uint32_t platform) __attribute__((weak_import));
 static uint32_t pt_dyld_get_base_platform(uint32_t platform) {
-    if ((platform == PLATFORM_MACCATALYST || platform == PLATFORM_IOS) &&
+    if ((platform == PLATFORM_IOS || platform == PLATFORM_IOSSIMULATOR || platform == PLATFORM_MACCATALYST) &&
         pt_is_bypass_enabled() &&
         !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
         return PLATFORM_IOS;
@@ -1430,9 +1445,24 @@ extern bool pt_orig_dyld_program_sdk_at_least(pt_dyld_build_version_t version)
 extern bool pt_orig_dyld_program_minos_at_least(pt_dyld_build_version_t version)
     __asm__("_dyld_program_minos_at_least") __attribute__((weak_import));
 
+__attribute__((visibility("hidden"))) uint32_t pt_packed_effective_ios_version(void) {
+    const char *ver = pt_get_spoofed_ios_version_cstr();
+    unsigned int maj = 18U, min = 3U, pat = 0U;
+    if (ver != NULL && ver[0] != '\0') {
+        (void)sscanf(ver, "%u.%u.%u", &maj, &min, &pat);
+    }
+    uint32_t packed = ((maj & 0xFFFFU) << 16) | ((min & 0xFFU) << 8) | (pat & 0xFFU);
+    uint32_t clamp = pt_get_compat_version_clamp();
+    if (clamp != 0U && packed > clamp) {
+        packed = clamp;
+    }
+    return packed;
+}
+
 static BOOL pt_extract_raw_versions_from_mh64(const struct mach_header_64 *mh64,
                                               uint32_t *out_minos,
-                                              uint32_t *out_sdk) {
+                                              uint32_t *out_sdk,
+                                              uint32_t *out_platform) {
     if (mh64 == NULL || !pt_is_valid_user_pointer(mh64) ||
         mh64->magic != MH_MAGIC_64 ||
         mh64->sizeofcmds == 0 || mh64->sizeofcmds > (1U << 20)) {
@@ -1443,8 +1473,9 @@ static BOOL pt_extract_raw_versions_from_mh64(const struct mach_header_64 *mh64,
     size_t off = sizeof(struct mach_header_64);
 
     int best_prio = 0; // 3=IOS, 2=MACCATALYST, 1=other LC_BUILD_VERSION
+    uint32_t best_platform = 0;
     uint32_t best_minos = 0, best_sdk = 0;
-    uint32_t vmin_minos = 0, vmin_sdk = 0;
+    uint32_t vmin_platform = 0, vmin_minos = 0, vmin_sdk = 0;
     BOOL has_vmin = NO;
 
     for (uint32_t i = 0; i < mh64->ncmds && off + sizeof(struct load_command) <= total; i++) {
@@ -1457,12 +1488,14 @@ static BOOL pt_extract_raw_versions_from_mh64(const struct mach_header_64 *mh64,
             int prio = (bv->platform == PLATFORM_IOS) ? 3 : ((bv->platform == PLATFORM_MACCATALYST) ? 2 : 1);
             if (prio > best_prio) {
                 best_prio = prio;
+                best_platform = bv->platform;
                 best_minos = bv->minos;
                 best_sdk = bv->sdk;
             }
         } else if ((lc->cmd == LC_VERSION_MIN_IPHONEOS || lc->cmd == LC_VERSION_MIN_MACOSX) &&
                    lc->cmdsize >= sizeof(struct version_min_command) && !has_vmin) {
             const struct version_min_command *vmc = (const struct version_min_command *)lc;
+            vmin_platform = (lc->cmd == LC_VERSION_MIN_MACOSX) ? 1U : PLATFORM_IOS;
             vmin_minos = vmc->version;
             vmin_sdk = vmc->sdk;
             has_vmin = YES;
@@ -1473,11 +1506,13 @@ static BOOL pt_extract_raw_versions_from_mh64(const struct mach_header_64 *mh64,
     if (best_prio > 0) {
         if (out_minos != NULL) *out_minos = best_minos;
         if (out_sdk != NULL) *out_sdk = best_sdk;
+        if (out_platform != NULL) *out_platform = best_platform;
         return YES;
     }
     if (has_vmin) {
         if (out_minos != NULL) *out_minos = vmin_minos;
         if (out_sdk != NULL) *out_sdk = vmin_sdk;
+        if (out_platform != NULL) *out_platform = vmin_platform;
         return YES;
     }
     return NO;
@@ -1490,25 +1525,31 @@ static BOOL pt_extract_spoofed_ios_image_versions(const struct mach_header *mh,
     if (real_mh == NULL) {
         return NO;
     }
-    uint32_t minos = 0, sdk = 0;
+    uint32_t minos = 0, sdk = 0, platform = 0;
     BOOL extracted = NO;
     if (real_mh == pt_get_main_executable_header()) {
         size_t bkp_len = 0;
         const uint8_t *bkp = pt_get_cached_backup_main_mach_header(&bkp_len);
         if (bkp != NULL && bkp_len >= sizeof(struct mach_header_64)) {
-            extracted = pt_extract_raw_versions_from_mh64((const struct mach_header_64 *)bkp, &minos, &sdk);
+            extracted = pt_extract_raw_versions_from_mh64((const struct mach_header_64 *)bkp, &minos, &sdk, &platform);
         }
     }
     if (!extracted) {
-        extracted = pt_extract_raw_versions_from_mh64((const struct mach_header_64 *)real_mh, &minos, &sdk);
+        extracted = pt_extract_raw_versions_from_mh64((const struct mach_header_64 *)real_mh, &minos, &sdk, &platform);
     }
     if (!extracted) {
         return NO;
     }
-    uint32_t clamp = pt_get_compat_version_clamp();
-    if (clamp != 0) {
-        if (minos > clamp) minos = clamp;
-        if (sdk > clamp) sdk = clamp;
+    if (platform == 1U) {
+        uint32_t eff = pt_packed_effective_ios_version();
+        minos = eff;
+        sdk = eff;
+    } else {
+        uint32_t clamp = pt_get_compat_version_clamp();
+        if (clamp != 0) {
+            if (minos > clamp) minos = clamp;
+            if (sdk > clamp) sdk = clamp;
+        }
     }
     if (out_minos != NULL) *out_minos = minos;
     if (out_sdk != NULL) *out_sdk = sdk;
@@ -1523,13 +1564,18 @@ static void pt_dyld_get_image_versions(
     }
     const void *caller = __builtin_return_address(0);
     if (pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(caller)) {
+        const struct mach_header *real_mh = pt_uncloak_shadow_mach_header(mh);
+        const char *img_path = pt_dyld_lookup_image_name_for_mh(real_mh);
+        if (pt_is_hidden_dyld_image_header(real_mh) ||
+            (img_path != NULL && pt_should_hide_dyld_image(img_path))) {
+            return;
+        }
         uint32_t minos = 0, sdk = 0;
         if (pt_extract_spoofed_ios_image_versions(mh, &minos, &sdk)) {
             callback(PLATFORM_IOS, sdk, minos);
             return;
         }
         if (pt_orig_dyld_get_image_versions != NULL) {
-            const struct mach_header *real_mh = pt_uncloak_shadow_mach_header(mh);
             uint32_t clamp = pt_get_compat_version_clamp();
             __block BOOL invoked = NO;
             pt_orig_dyld_get_image_versions(real_mh, ^(uint32_t platform, uint32_t sdk_version, uint32_t min_version) {
@@ -1537,8 +1583,11 @@ static void pt_dyld_get_image_versions(
                     return;
                 }
                 invoked = YES;
-                (void)platform;
-                if (clamp != 0) {
+                if (platform == 1U) {
+                    uint32_t eff = pt_packed_effective_ios_version();
+                    sdk_version = eff;
+                    min_version = eff;
+                } else if (clamp != 0) {
                     if (sdk_version > clamp) sdk_version = clamp;
                     if (min_version > clamp) min_version = clamp;
                 }
@@ -1743,10 +1792,14 @@ typedef const struct mach_header *(*pt_dyld_get_prog_image_header_fn)(void);
 extern const struct mach_header *pt_orig_sym_dyld_get_prog_image_header(void) __asm__("__dyld_get_prog_image_header") __attribute__((weak_import));
 
 static const struct mach_header *pt_dyld_get_prog_image_header(void) {
-    if (&pt_orig_sym_dyld_get_prog_image_header == NULL) {
-        return _dyld_get_image_header(0);
+    const struct mach_header *mh = (&pt_orig_sym_dyld_get_prog_image_header == NULL)
+        ? _dyld_get_image_header(0)
+        : pt_orig_sym_dyld_get_prog_image_header();
+    if (mh != NULL && pt_is_bypass_enabled() &&
+        !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
+        pt_try_sanitize_mach_header_page0_in_place(mh);
     }
-    return pt_orig_sym_dyld_get_prog_image_header();
+    return mh;
 }
 
 extern const char *pt_orig_sym_dyld_shared_cache_real_path(const char *path) __asm__("__dyld_shared_cache_real_path") __attribute__((weak_import));
@@ -2003,15 +2056,33 @@ static void pt_dyld_process_info_get_state(pt_dyld_process_info_t info, void *st
     fn(info, stateInfo);
 }
 
+__attribute__((visibility("hidden"))) const char *pt_ios_shared_cache_base_path(void) {
+    unsigned int maj = 18U;
+    if (pt_is_compat13_7_active()) {
+        maj = 13U;
+    } else {
+        const char *ver = pt_get_spoofed_ios_version_cstr();
+        if (ver != NULL && ver[0] != '\0') {
+            (void)sscanf(ver, "%u", &maj);
+        }
+    }
+    const char *model = pt_get_device_model_cstr();
+    BOOL is_arm64 = (model != NULL && strcmp(model, "iPad6,7") == 0);
+    if (maj < 16U) {
+        return is_arm64
+            ? "/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64"
+            : "/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e";
+    }
+    return is_arm64
+        ? "/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64"
+        : "/System/Cryptexes/OS/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e";
+}
+
 extern const char *dyld_shared_cache_file_path(void) __attribute__((weak_import));
 static const char *pt_dyld_shared_cache_file_path(void) {
     if (pt_is_bypass_enabled() &&
         !pt_is_effective_system_or_playtools_caller(__builtin_return_address(0))) {
-        const char *model = pt_get_device_model_cstr();
-        if (model != NULL && strcmp(model, "iPad6,7") == 0) {
-            return "/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64";
-        }
-        return "/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e";
+        return pt_ios_shared_cache_base_path();
     }
     return (dyld_shared_cache_file_path != NULL) ? dyld_shared_cache_file_path() : NULL;
 }
@@ -2271,6 +2342,39 @@ __attribute__((visibility("hidden"))) BOOL pt_is_class_in_hidden_image(Class cls
     return pt_is_hidden_dyld_image_name(img);
 }
 
+__attribute__((visibility("hidden"))) BOOL pt_is_address_in_hidden_dyld_image(const void *addr) {
+    if (addr == NULL) {
+        return NO;
+    }
+    BOOL hit = NO, in_dsc = NO;
+    pt_dsc_range_cache_query(&s_hidden_img_cache, (uintptr_t)addr, &hit, &in_dsc);
+    if (hit) {
+        return YES;
+    }
+    if (pt_is_compat13_7_active()) {
+        BOOL p13_hit = NO, p13_dsc = NO;
+        pt_dsc_range_cache_query(&s_post13_cache, (uintptr_t)addr, &p13_hit, &p13_dsc);
+        if (p13_hit) {
+            return YES;
+        }
+    }
+    if (in_dsc) {
+        return NO;
+    }
+    const struct mach_header *mh = dyld_image_header_containing_address(addr);
+    if (mh == NULL) {
+        return NO;
+    }
+    if (pt_is_hidden_dyld_image_header(mh)) {
+        return YES;
+    }
+    const char *img = pt_dyld_lookup_image_name_for_mh(mh);
+    if (img == NULL) {
+        return NO;
+    }
+    return pt_should_hide_dyld_image(img);
+}
+
 static bool pt_dyld_shared_cache_contains_path(const char *path) {
     if (pt_orig_dyld_shared_cache_contains_path == NULL) {
         return false;
@@ -2355,7 +2459,6 @@ static void pt_dyld_images_for_addresses(unsigned count,
     pt_orig_dyld_images_for_addresses(count, resolved_addrs, infos);
     free(heap_addrs);
 
-    const struct mach_header *fb_hdr = _dyld_get_image_header(pt_fallback_system_image_index());
     for (unsigned i = 0; i < count; i++) {
         const struct mach_header *mh = infos[i].image;
         if (mh == NULL) {
@@ -2363,9 +2466,7 @@ static void pt_dyld_images_for_addresses(unsigned count,
         }
         const char *path = pt_dyld_lookup_image_name_for_mh(mh);
         if (pt_is_hidden_dyld_image_header(mh) || (path != NULL && pt_should_hide_dyld_image(path))) {
-            memset(infos[i].uuid, 0, sizeof(infos[i].uuid));
-            infos[i].offsetInImage = 0;
-            infos[i].image = fb_hdr;
+            memset(&infos[i], 0, sizeof(infos[i]));
         }
     }
 }
@@ -2512,25 +2613,34 @@ static void pt_master_dyld_bulk_cb(unsigned count, const struct mach_header *mhs
     if (count == 0 || mhs == NULL) {
         return;
     }
+    const struct mach_header **cand_mhs = (const struct mach_header **)malloc((size_t)count * sizeof(const struct mach_header *));
+    const char **cand_paths = (const char **)malloc((size_t)count * sizeof(const char *));
     const struct mach_header **clean_mhs = (const struct mach_header **)malloc((size_t)count * sizeof(const struct mach_header *));
     const char **clean_paths = (const char **)malloc((size_t)count * sizeof(const char *));
-    if (clean_mhs == NULL || clean_paths == NULL) {
+    if (cand_mhs == NULL || cand_paths == NULL || clean_mhs == NULL || clean_paths == NULL) {
+        free(cand_mhs);
+        free(cand_paths);
         free(clean_mhs);
         free(clean_paths);
         return;
     }
-    unsigned kept = 0;
-    pthread_mutex_lock(&s_load_notify_mutex);
+    unsigned cand_count = 0;
     for (unsigned i = 0; i < count; i++) {
         const struct mach_header *mh = mhs[i];
         const char *raw_p = (paths != NULL && paths[i] != NULL) ? paths[i] : pt_dyld_lookup_image_name_for_mh(mh);
         if (mh == NULL || pt_is_hidden_dyld_image_header(mh) || (raw_p != NULL && pt_should_hide_dyld_image(raw_p))) {
             continue;
         }
-        const char *clean_p = (raw_p != NULL) ? pt_sanitize_image_path_for_app(raw_p) : NULL;
-        if (pt_append_visible_bulk_rec_locked(mh, clean_p)) {
-            clean_mhs[kept] = mh;
-            clean_paths[kept] = clean_p;
+        cand_mhs[cand_count] = mh;
+        cand_paths[cand_count] = (raw_p != NULL) ? pt_sanitize_image_path_for_app(raw_p) : NULL;
+        cand_count++;
+    }
+    unsigned kept = 0;
+    pthread_mutex_lock(&s_load_notify_mutex);
+    for (unsigned i = 0; i < cand_count; i++) {
+        if (pt_append_visible_bulk_rec_locked(cand_mhs[i], cand_paths[i])) {
+            clean_mhs[kept] = cand_mhs[i];
+            clean_paths[kept] = cand_paths[i];
             kept++;
         }
     }
@@ -2546,6 +2656,8 @@ static void pt_master_dyld_bulk_cb(unsigned count, const struct mach_header *mhs
             cbs[i](kept, clean_mhs, clean_paths);
         }
     }
+    free(cand_mhs);
+    free(cand_paths);
     free(clean_mhs);
     free(clean_paths);
 }
@@ -2790,8 +2902,190 @@ static void pt_dyld_process_snapshot_for_each_image(void *snapshot, void (^block
     pt_dyld_for_each_image_common(snapshot, block, __builtin_return_address(0), pt_orig_dyld_process_snapshot_for_each_image);
 }
 
+static const char *pt_rewrite_shared_cache_file_path(const char *raw_path, char *out_buf, size_t out_cap) {
+    const char *base_prefix = pt_ios_shared_cache_base_path();
+    if (out_buf == NULL || out_cap == 0U) {
+        return base_prefix;
+    }
+    const char *suffix = "";
+    if (raw_path != NULL) {
+        const char *m_e = strstr(raw_path, "dyld_shared_cache_arm64e");
+        const char *m_a = (m_e == NULL) ? strstr(raw_path, "dyld_shared_cache_arm64") : NULL;
+        if (m_e != NULL) {
+            suffix = m_e + 24;
+        } else if (m_a != NULL) {
+            suffix = m_a + 23;
+        }
+    }
+    int written = snprintf(out_buf, out_cap, "%s%s", base_prefix, suffix);
+    if (written < 0 || (size_t)written >= out_cap) {
+        strlcpy(out_buf, base_prefix, out_cap);
+    }
+    return out_buf;
+}
+
+__attribute__((visibility("hidden"))) const struct mach_header *pt_dyld_get_raw_dlopen_image_header(void *handle) {
+    if (handle == NULL || pt_orig_dyld_get_dlopen_image_header == NULL) {
+        return NULL;
+    }
+    return pt_orig_dyld_get_dlopen_image_header(handle);
+}
+
+__attribute__((visibility("hidden"))) void pt_dyld_sanitize_dlopen_handle_header_if_needed(void *handle) {
+    if (handle == NULL || pt_orig_dyld_get_dlopen_image_header == NULL || !pt_is_bypass_enabled()) {
+        return;
+    }
+    const struct mach_header *mh = pt_orig_dyld_get_dlopen_image_header(handle);
+    if (mh != NULL && !pt_is_hidden_dyld_image_header(mh)) {
+        pt_try_sanitize_mach_header_page0_in_place(mh);
+    }
+}
+
 static void pt_dyld_shared_cache_for_each_image(void *cache, void (^block)(void *image)) {
     pt_dyld_for_each_image_common(cache, block, __builtin_return_address(0), pt_orig_dyld_shared_cache_for_each_image);
+}
+
+struct pt_dyld_shared_cache_dylib_text_info {
+    uint64_t version;
+    uint64_t loadAddressUnslid;
+    uint64_t textSegmentSize;
+    uuid_t dylibUuid;
+    const char *path;
+    uint64_t textSegmentOffset;
+};
+
+extern bool pt_orig_dyld_shared_cache_file_path_containing_address(const void *addr,
+                                                                   char path[PATH_MAX],
+                                                                   uint64_t *fileOffset)
+    __asm__("__dyld_shared_cache_file_path_containing_address") __attribute__((weak_import));
+extern void pt_orig_dyld_shared_cache_for_each_file(void *cache, void (^block)(const char *file_path))
+    __asm__("_dyld_shared_cache_for_each_file") __attribute__((weak_import));
+extern int pt_orig_dyld_shared_cache_iterate_text(
+    const uuid_t cacheUuid,
+    void (^callback)(const struct pt_dyld_shared_cache_dylib_text_info *info))
+    __asm__("_dyld_shared_cache_iterate_text") __attribute__((weak_import));
+extern int pt_orig_dyld_shared_cache_find_iterate_text(
+    const uuid_t cacheUuid,
+    const char *extraSearchDirs[],
+    void (^callback)(const struct pt_dyld_shared_cache_dylib_text_info *info))
+    __asm__("_dyld_shared_cache_find_iterate_text") __attribute__((weak_import));
+
+static bool pt_dyld_shared_cache_file_path_containing_address(const void *addr,
+                                                              char path[PATH_MAX],
+                                                              uint64_t *fileOffset) {
+    if (pt_orig_dyld_shared_cache_file_path_containing_address == NULL) {
+        return false;
+    }
+    const void *caller = __builtin_return_address(0);
+    if (pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(caller)) {
+        if (pt_is_compat13_7_active()) {
+            if (path != NULL) {
+                path[0] = '\0';
+            }
+            return false;
+        }
+        const void *resolved = pt_resolve_interposed_target(addr);
+        if (resolved != NULL &&
+            (pt_is_address_in_playtools(resolved) || pt_is_address_in_hidden_dyld_image(resolved))) {
+            if (path != NULL) {
+                path[0] = '\0';
+            }
+            return false;
+        }
+        bool ok = pt_orig_dyld_shared_cache_file_path_containing_address(resolved, path, fileOffset);
+        if (ok && path != NULL) {
+            if (pt_should_hide_dyld_image(path)) {
+                path[0] = '\0';
+                return false;
+            }
+            char rewritten[PATH_MAX];
+            (void)pt_rewrite_shared_cache_file_path(path, rewritten, sizeof(rewritten));
+            strlcpy(path, rewritten, PATH_MAX);
+        }
+        return ok;
+    }
+    return pt_orig_dyld_shared_cache_file_path_containing_address(addr, path, fileOffset);
+}
+
+static void pt_dyld_shared_cache_for_each_file(void *cache, void (^block)(const char *file_path)) {
+    if (pt_orig_dyld_shared_cache_for_each_file == NULL || cache == NULL || block == NULL) {
+        return;
+    }
+    const void *caller = __builtin_return_address(0);
+    if (pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(caller)) {
+        if (pt_is_compat13_7_active()) {
+            return;
+        }
+        pt_orig_dyld_shared_cache_for_each_file(cache, ^(const char *file_path) {
+            char rewritten[PATH_MAX];
+            (void)pt_rewrite_shared_cache_file_path(file_path, rewritten, sizeof(rewritten));
+            block(rewritten);
+        });
+        return;
+    }
+    pt_orig_dyld_shared_cache_for_each_file(cache, block);
+}
+
+static int pt_dyld_shared_cache_iterate_text(
+    const uuid_t cacheUuid,
+    void (^callback)(const struct pt_dyld_shared_cache_dylib_text_info *info)) {
+    if (pt_orig_dyld_shared_cache_iterate_text == NULL || callback == NULL) {
+        return -1;
+    }
+    const void *caller = __builtin_return_address(0);
+    if (pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(caller)) {
+        return pt_orig_dyld_shared_cache_iterate_text(cacheUuid, ^(const struct pt_dyld_shared_cache_dylib_text_info *info) {
+            if (info == NULL) {
+                return;
+            }
+            if (info->path != NULL && pt_should_hide_dyld_image(info->path)) {
+                return;
+            }
+            struct pt_dyld_shared_cache_dylib_text_info copy = *info;
+            if (copy.path != NULL) {
+                const char *san = pt_dyld_sanitize_or_hide_image_path(copy.path);
+                if (san == NULL) {
+                    return;
+                }
+                copy.path = san;
+            }
+            callback(&copy);
+        });
+    }
+    return pt_orig_dyld_shared_cache_iterate_text(cacheUuid, callback);
+}
+
+static int pt_dyld_shared_cache_find_iterate_text(
+    const uuid_t cacheUuid,
+    const char *extraSearchDirs[],
+    void (^callback)(const struct pt_dyld_shared_cache_dylib_text_info *info)) {
+    if (pt_orig_dyld_shared_cache_find_iterate_text == NULL || callback == NULL) {
+        return -1;
+    }
+    const void *caller = __builtin_return_address(0);
+    if (pt_is_bypass_enabled() && !pt_is_effective_system_or_playtools_caller(caller)) {
+        return pt_orig_dyld_shared_cache_find_iterate_text(
+            cacheUuid,
+            extraSearchDirs,
+            ^(const struct pt_dyld_shared_cache_dylib_text_info *info) {
+                if (info == NULL) {
+                    return;
+                }
+                if (info->path != NULL && pt_should_hide_dyld_image(info->path)) {
+                    return;
+                }
+                struct pt_dyld_shared_cache_dylib_text_info copy = *info;
+                if (copy.path != NULL) {
+                    const char *san = pt_dyld_sanitize_or_hide_image_path(copy.path);
+                    if (san == NULL) {
+                        return;
+                    }
+                    copy.path = san;
+                }
+                callback(&copy);
+            });
+    }
+    return pt_orig_dyld_shared_cache_find_iterate_text(cacheUuid, extraSearchDirs, callback);
 }
 
 static const char *pt_dyld_image_get_path_common(void *image,
@@ -2863,4 +3157,7 @@ PT_INTERPOSE_WEAK_NAMED_FLAGS(pt_dyld_image_get_file_path, pt_orig_dyld_image_ge
 PT_INTERPOSE_WEAK_NAMED_FLAGS(pt_dyld_image_get_installname, pt_orig_dyld_image_get_installname, "dyld_image_get_installname", PT_DLSYM_FLAG_HIDE_IN_COMPAT13_7)
 PT_INTERPOSE_WEAK(pt_dyld_shared_cache_file_path, dyld_shared_cache_file_path)
 PT_INTERPOSE_WEAK_NAMED_FLAGS(pt_dyld_shared_cache_contains_path, pt_orig_dyld_shared_cache_contains_path, "_dyld_shared_cache_contains_path", PT_DLSYM_FLAG_HIDE_IN_COMPAT13_7)
-PT_DLSYM_REGISTER_RAW("_dyld_shared_cache_file_path_containing_address", NULL, NULL, PT_DLSYM_FLAG_HIDE_IN_COMPAT13_7)
+PT_INTERPOSE_WEAK_NAMED_FLAGS(pt_dyld_shared_cache_file_path_containing_address, pt_orig_dyld_shared_cache_file_path_containing_address, "_dyld_shared_cache_file_path_containing_address", PT_DLSYM_FLAG_HIDE_IN_COMPAT13_7)
+PT_INTERPOSE_WEAK_NAMED_FLAGS(pt_dyld_shared_cache_for_each_file, pt_orig_dyld_shared_cache_for_each_file, "dyld_shared_cache_for_each_file", PT_DLSYM_FLAG_HIDE_IN_COMPAT13_7)
+PT_INTERPOSE_WEAK_NAMED(pt_dyld_shared_cache_iterate_text, pt_orig_dyld_shared_cache_iterate_text, "dyld_shared_cache_iterate_text")
+PT_INTERPOSE_WEAK_NAMED(pt_dyld_shared_cache_find_iterate_text, pt_orig_dyld_shared_cache_find_iterate_text, "dyld_shared_cache_find_iterate_text")

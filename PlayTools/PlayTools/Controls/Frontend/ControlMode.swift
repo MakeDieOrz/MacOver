@@ -47,6 +47,7 @@ public final class ControlMode: Equatable, @unchecked Sendable {
     private var mouseAdapter: MouseEventAdapter?
     private var controllerAdapter: ControllerEventAdapter?
     private var keyWindowObserver: NSObjectProtocol?
+    private var physicalCursorHidden = false
 
     private var currentMode: ControlModeLiteral {
         stateLock.withLock { controlMode }
@@ -152,7 +153,9 @@ public final class ControlMode: Equatable, @unchecked Sendable {
     }
 
     private func shouldEnableBackgroundControllerMonitoring() -> Bool {
-        (PlaySettings.shared.reportedIOSVersion as String) != "compat13_7"
+        !PTSafeMode.isActive
+            && PlaySettings.shared.keymapping
+            && (PlaySettings.shared.reportedIOSVersion as String) != "compat13_7"
     }
 
     private func configureGameController(_ controller: GCController) {
@@ -323,85 +326,39 @@ public final class ControlMode: Equatable, @unchecked Sendable {
     }
 
     public func set(_ mode: ControlModeLiteral) {
-        let nextKeyboard = EventAdapters.keyboard(controlMode: mode)
-        let nextMouse = EventAdapters.mouse(controlMode: mode)
-        let nextController = EventAdapters.controller(controlMode: mode)
-        let nextHidden = nextMouse.cursorHidden()
-
-        let (previousMode, wasHidden, first, prevKeyboard, prevController) = stateLock.withLock {
-            () -> (ControlModeLiteral, Bool, Bool, KeyboardEventAdapter?, ControllerEventAdapter?) in
-            let prev = controlMode
-            let prevHidden = mouseAdapter?.cursorHidden() ?? false
-            let isFirst = mouseAdapter == nil
-            let oldKeyboard = keyboardAdapter
-            let oldController = controllerAdapter
-            keyboardAdapter = nextKeyboard
-            mouseAdapter = nextMouse
-            controllerAdapter = nextController
-            controlMode = mode
-            return (prev, prevHidden, isFirst, oldKeyboard, oldController)
-        }
-
-        let isGameplayMode = (mode == .cameraRotate || mode == .arbitraryClick)
-        if !isGameplayMode {
-            prevKeyboard?.deactivate()
-            prevController?.deactivate()
-            EventAdapters.sharedKeyboardState.releaseHeldKeys()
-            EventAdapters.sharedControllerState.deactivate()
-        } else if !first && previousMode != mode && nextHidden != wasHidden {
-            ThumbstickCursorControl.invalidateAll()
-        }
-
-        let invalidation = PTControlModeTransitionPolicy.invalidation(
-            from: previousMode.rawValue,
-            to: mode.rawValue,
-            wasCursorHidden: wasHidden,
-            nextCursorHidden: nextHidden,
-            isInitial: first,
-            keymappingEnabled: settings.keymapping
-        )
-
-        if nextHidden != wasHidden && settings.keymapping {
-            if wasHidden {
-                Toast.internalNotificationCenter.post(name: NSNotification.Name.playtoolsCursorWillShow,
-                                                      object: nil, userInfo: [:])
-                if screen.fullscreen {
-                    screen.switchDock(true)
-                }
-                AKInterface.shared?.unhideCursor()
-            } else {
-                Toast.internalNotificationCenter.post(name: NSNotification.Name.playtoolsCursorWillHide,
-                                                      object: nil, userInfo: [:])
-                AKInterface.shared?.hideCursor()
-                if screen.fullscreen {
-                    screen.switchDock(false)
-                }
-            }
-            Toucher.writeLog(logMessage: "cursor show switched to \(!wasHidden)")
-        }
-
-        switch invalidation {
-        case .none:
-            break
-        case .nonButtonActions:
-            ActionDispatcher.invalidateNonButtonActions()
-        case .allActions:
-            ActionDispatcher.invalidateActions()
-        }
-
-        PTSyntheticInput.publishCurrentControlMode(mode)
+        applyMode(mode, allowHidePhysicalCursor: true)
     }
 
     public func setSyntheticMode(_ mode: ControlModeLiteral) {
+        applyMode(mode, allowHidePhysicalCursor: false)
+    }
+
+    private func applyMode(_ mode: ControlModeLiteral, allowHidePhysicalCursor: Bool) {
         let nextKeyboard = EventAdapters.keyboard(controlMode: mode)
         let nextMouse = EventAdapters.mouse(controlMode: mode)
         let nextController = EventAdapters.controller(controlMode: mode)
         let nextHidden = nextMouse.cursorHidden()
 
-        let (previousMode, wasHidden, first, prevKeyboard, prevController) = stateLock.withLock {
-            () -> (ControlModeLiteral, Bool, Bool, KeyboardEventAdapter?, ControllerEventAdapter?) in
+        let (
+            previousMode,
+            wasHidden,
+            first,
+            prevKeyboard,
+            prevController,
+            shouldShowCursor,
+            shouldHideCursor
+        ) = stateLock.withLock {
+            () -> (
+                ControlModeLiteral,
+                Bool,
+                Bool,
+                KeyboardEventAdapter?,
+                ControllerEventAdapter?,
+                Bool,
+                Bool
+            ) in
             let prev = controlMode
-            let prevHidden = mouseAdapter?.cursorHidden() ?? false
+            let prevHidden = physicalCursorHidden
             let isFirst = mouseAdapter == nil
             let oldKeyboard = keyboardAdapter
             let oldController = controllerAdapter
@@ -409,7 +366,27 @@ public final class ControlMode: Equatable, @unchecked Sendable {
             mouseAdapter = nextMouse
             controllerAdapter = nextController
             controlMode = mode
-            return (prev, prevHidden, isFirst, oldKeyboard, oldController)
+
+            var showCursor = false
+            var hideCursor = false
+            if settings.keymapping {
+                if !allowHidePhysicalCursor {
+                    // Synthetic transitions must never hide the user's cursor,
+                    // but exiting a cursor-hiding mode should unhide it cleanly.
+                    if prevHidden && !nextHidden {
+                        physicalCursorHidden = false
+                        showCursor = true
+                    }
+                } else if nextHidden != prevHidden {
+                    physicalCursorHidden = nextHidden
+                    showCursor = prevHidden
+                    hideCursor = !prevHidden
+                }
+            } else if prevHidden {
+                physicalCursorHidden = false
+                showCursor = true
+            }
+            return (prev, prevHidden, isFirst, oldKeyboard, oldController, showCursor, hideCursor)
         }
 
         let isGameplayMode = (mode == .cameraRotate || mode == .arbitraryClick)
@@ -430,6 +407,24 @@ public final class ControlMode: Equatable, @unchecked Sendable {
             isInitial: first,
             keymappingEnabled: settings.keymapping
         )
+
+        if shouldShowCursor {
+            Toast.internalNotificationCenter.post(name: NSNotification.Name.playtoolsCursorWillShow,
+                                                  object: nil, userInfo: [:])
+            if screen.fullscreen {
+                screen.switchDock(true)
+            }
+            AKInterface.shared?.unhideCursor()
+            Toucher.writeLog(logMessage: "cursor show switched to true")
+        } else if shouldHideCursor {
+            Toast.internalNotificationCenter.post(name: NSNotification.Name.playtoolsCursorWillHide,
+                                                  object: nil, userInfo: [:])
+            AKInterface.shared?.hideCursor()
+            if screen.fullscreen {
+                screen.switchDock(false)
+            }
+            Toucher.writeLog(logMessage: "cursor show switched to false")
+        }
 
         switch invalidation {
         case .none:

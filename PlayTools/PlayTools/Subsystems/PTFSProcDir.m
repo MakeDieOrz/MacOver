@@ -236,6 +236,7 @@ static void pt_sanitize_vinfo_stat_in_place(struct vinfo_stat *vs) {
     if (vs == NULL || !pt_is_bypass_enabled()) {
         return;
     }
+    vs->vst_uid = pt_map_spoofed_uid(vs->vst_uid);
     if (vs->vst_gid == 20U) {
         vs->vst_gid = 501U;
     }
@@ -300,7 +301,7 @@ static int pt_sanitize_proc_fd_or_fileport_buffer(int ret,
             }
             char vout[PATH_MAX];
             const char *virt = pt_virtualize_path_for_app(vp.pvip.vip_path, vout, sizeof(vout), YES);
-            if (virt != vp.pvip.vip_path) {
+            if (virt != NULL && virt != vp.pvip.vip_path) {
                 strlcpy(vp.pvip.vip_path, virt, sizeof(vp.pvip.vip_path));
             }
             pt_sanitize_vinfo_stat_in_place(&vp.pvip.vip_vi.vi_stat);
@@ -437,7 +438,7 @@ static void pt_sanitize_vnode_vip_path(char *vip_path, size_t cap, const void *c
     }
     char vout[PATH_MAX];
     const char *virt = pt_virtualize_path_for_app(vip_path, vout, sizeof(vout), YES);
-    if (virt != vip_path) {
+    if (virt != NULL && virt != vip_path) {
         strlcpy(vip_path, virt, cap);
     } else {
         const char *san = pt_sanitize_image_path_for_cstr(vip_path);
@@ -448,6 +449,14 @@ static void pt_sanitize_vnode_vip_path(char *vip_path, size_t cap, const void *c
 }
 
 
+static int pt_fs_proc_pidinfo_ex(int pid,
+                                     int flavor,
+                                     uint64_t arg,
+                                     void *buffer,
+                                     int buffersize,
+                                     const void *caller,
+                                     BOOL raw_syscall_abi);
+
 static int pt_proc_regionfilename(int pid, uint64_t address, void *buffer, uint32_t buffersize) {
     const void *caller = __builtin_return_address(0);
     BOOL is_sys = pt_is_effective_system_or_playtools_caller(caller);
@@ -455,24 +464,20 @@ static int pt_proc_regionfilename(int pid, uint64_t address, void *buffer, uint3
         errno = ESRCH;
         return 0;
     }
-    int ret = proc_regionfilename(pid, address, buffer, buffersize);
-    if (ret > 0 && buffer != NULL && buffersize > 1 && !is_sys) {
-        char *pbuf = (char *)buffer;
-        if (pt_should_hide_dyld_image(pbuf) ||
-            pt_is_sensitive_host_fd_path(pbuf, caller)) {
-            const char *fb = pt_fallback_system_image_path();
-            size_t n = strlcpy(pbuf, fb, (size_t)buffersize);
-            return (n < (size_t)buffersize) ? (int)n : (int)(buffersize - 1);
+    if (!is_sys && pt_is_bypass_enabled()) {
+        if (buffer == NULL || buffersize == 0U) {
+            return 0;
         }
-        char vout[PATH_MAX];
-        const char *virt = pt_virtualize_path_for_app(pbuf, vout, sizeof(vout), YES);
-        const char *san = (virt != pbuf) ? virt : pt_sanitize_image_path_for_cstr(pbuf);
-        if (san != pbuf) {
-            size_t n = strlcpy(pbuf, san, (size_t)buffersize);
-            return (n < (size_t)buffersize) ? (int)n : (int)(buffersize - 1);
+        struct proc_regionwithpathinfo rp;
+        memset(&rp, 0, sizeof(rp));
+        int r = pt_fs_proc_pidinfo_ex(pid, PROC_PIDREGIONPATHINFO, address, &rp, (int)sizeof(rp), caller, NO);
+        if (r <= 0) {
+            return 0;
         }
+        size_t n = strlcpy((char *)buffer, rp.prp_vip.vip_path, (size_t)buffersize);
+        return (n < (size_t)buffersize) ? (int)n : (int)(buffersize - 1U);
     }
-    return ret;
+    return proc_regionfilename(pid, address, buffer, buffersize);
 }
 
 __attribute__((visibility("hidden")))
@@ -546,6 +551,9 @@ static void pt_sanitize_proc_bsdinfo_in_place(struct proc_bsdinfo *binfo, BOOL b
     binfo->pbi_flags &= ~(uint32_t)PROC_FLAG_TRACED;
     binfo->pbi_ppid = 1;
     if (bypass_active) {
+        binfo->pbi_uid = pt_map_spoofed_uid(binfo->pbi_uid);
+        binfo->pbi_ruid = pt_map_spoofed_uid(binfo->pbi_ruid);
+        binfo->pbi_svuid = pt_map_spoofed_uid(binfo->pbi_svuid);
         if (binfo->pbi_gid == 20U) {
             binfo->pbi_gid = 501U;
         }
@@ -796,6 +804,9 @@ static int pt_fs_proc_pidinfo_ex(int pid,
                 sinfo->pbsi_flags &= ~(uint32_t)PROC_FLAG_TRACED;
                 sinfo->pbsi_ppid = 1;
                 if (bypass_active) {
+                    sinfo->pbsi_uid = pt_map_spoofed_uid(sinfo->pbsi_uid);
+                    sinfo->pbsi_ruid = pt_map_spoofed_uid(sinfo->pbsi_ruid);
+                    sinfo->pbsi_svuid = pt_map_spoofed_uid(sinfo->pbsi_svuid);
                     if (sinfo->pbsi_gid == 20U) {
                         sinfo->pbsi_gid = 501U;
                     }
@@ -1119,7 +1130,25 @@ typedef struct {
 static _Atomic uint64_t s_dir_close_gen = 1;
 static _Atomic uint64_t s_tracked_dir_fd_bitmap[4] = {0, 0, 0, 0};
 static _Atomic int32_t s_tracked_dir_fd_high_count = 0;
-static _Thread_local pt_dir_path_cache_entry_t s_tls_dir_path_cache[PT_DIR_PATH_CACHE_SLOTS];
+static pthread_key_t s_tls_dir_path_cache_key;
+static pthread_once_t s_tls_dir_path_cache_key_once = PTHREAD_ONCE_INIT;
+
+static void pt_tls_dir_path_cache_init_key(void) {
+    (void)pthread_key_create(&s_tls_dir_path_cache_key, free);
+}
+
+static pt_dir_path_cache_entry_t *pt_tls_dir_path_cache_get(BOOL allocate) {
+    (void)pthread_once(&s_tls_dir_path_cache_key_once, pt_tls_dir_path_cache_init_key);
+    pt_dir_path_cache_entry_t *arr = (pt_dir_path_cache_entry_t *)pthread_getspecific(s_tls_dir_path_cache_key);
+    if (arr == NULL && allocate) {
+        arr = (pt_dir_path_cache_entry_t *)calloc(PT_DIR_PATH_CACHE_SLOTS, sizeof(pt_dir_path_cache_entry_t));
+        if (arr != NULL && pthread_setspecific(s_tls_dir_path_cache_key, arr) != 0) {
+            free(arr);
+            arr = NULL;
+        }
+    }
+    return arr;
+}
 
 static inline void pt_dir_fd_mark_tracked(int fd) {
     if (fd < 0) {
@@ -1137,12 +1166,22 @@ __attribute__((visibility("hidden"))) void pt_fs_notify_dir_fd_changed(int fd) {
     if (fd < 0) {
         return;
     }
+    pt_attr_invalidate_dir_fd(fd);
     BOOL tracked = NO;
     if (fd < 256) {
-        uint64_t word = atomic_load_explicit(&s_tracked_dir_fd_bitmap[(unsigned int)fd >> 6U], memory_order_acquire);
+        uint64_t word = atomic_fetch_and_explicit(&s_tracked_dir_fd_bitmap[(unsigned int)fd >> 6U],
+                                                  ~(1ULL << ((unsigned int)fd & 63U)),
+                                                  memory_order_acq_rel);
         tracked = ((word & (1ULL << ((unsigned int)fd & 63U))) != 0ULL);
     } else {
-        tracked = (atomic_load_explicit(&s_tracked_dir_fd_high_count, memory_order_acquire) > 0);
+        int32_t cur = atomic_load_explicit(&s_tracked_dir_fd_high_count, memory_order_acquire);
+        while (cur > 0) {
+            if (atomic_compare_exchange_weak_explicit(&s_tracked_dir_fd_high_count, &cur, cur - 1,
+                                                      memory_order_acq_rel, memory_order_acquire)) {
+                tracked = YES;
+                break;
+            }
+        }
     }
     if (tracked) {
         atomic_fetch_add_explicit(&s_dir_close_gen, 1ULL, memory_order_acq_rel);
@@ -1156,9 +1195,10 @@ static const char *pt_dir_cached_getpath(DIR *dirp, int dfd, char *scratch, size
     if (dirp != NULL) {
         uint64_t gen = pt_fs_path_cache_generation();
         uint64_t close_gen = atomic_load_explicit(&s_dir_close_gen, memory_order_acquire);
+        pt_dir_path_cache_entry_t *cache = pt_tls_dir_path_cache_get(YES);
         size_t slot = ((size_t)(uintptr_t)dfd ^ ((size_t)(uintptr_t)dirp >> 4U)) & (PT_DIR_PATH_CACHE_SLOTS - 1U);
-        pt_dir_path_cache_entry_t *e = &s_tls_dir_path_cache[slot];
-        if (e->valid && e->gen == gen && e->close_gen == close_gen &&
+        pt_dir_path_cache_entry_t *e = (cache != NULL) ? &cache[slot] : NULL;
+        if (e != NULL && e->valid && e->gen == gen && e->close_gen == close_gen &&
             e->fd == dfd && e->dirp == dirp && e->len < scratch_cap) {
             if (inout_in_data_root != NULL && *inout_in_data_root < 0) {
                 *inout_in_data_root = e->in_data_root;
@@ -1169,11 +1209,12 @@ static const char *pt_dir_cached_getpath(DIR *dirp, int dfd, char *scratch, size
             return NULL;
         }
         size_t slen = strlen(scratch);
-        if (slen < sizeof(e->path)) {
+        if (e != NULL && slen < sizeof(e->path)) {
             pt_dir_fd_mark_tracked(dfd);
+            uint64_t post_mark_close_gen = atomic_load_explicit(&s_dir_close_gen, memory_order_acquire);
             int in_root = pt_path_equals_real_data_root(scratch) ? 1 : 0;
             e->gen = gen;
-            e->close_gen = close_gen;
+            e->close_gen = post_mark_close_gen;
             e->dirp = dirp;
             e->fd = dfd;
             e->in_data_root = in_root;
@@ -1193,8 +1234,12 @@ static const char *pt_dir_cached_getpath(DIR *dirp, int dfd, char *scratch, size
 }
 
 static void pt_dir_cached_invalidate(DIR *dirp, int dfd) {
+    pt_dir_path_cache_entry_t *cache = pt_tls_dir_path_cache_get(NO);
+    if (cache == NULL) {
+        return;
+    }
     for (size_t i = 0; i < PT_DIR_PATH_CACHE_SLOTS; i++) {
-        pt_dir_path_cache_entry_t *e = &s_tls_dir_path_cache[i];
+        pt_dir_path_cache_entry_t *e = &cache[i];
         if (e->valid && ((dirp != NULL && e->dirp == dirp) || (dfd >= 0 && e->fd == dfd))) {
             e->valid = NO;
         }
@@ -1248,8 +1293,13 @@ static int pt_closedir(DIR *dirp) {
         errno = EINVAL;
         return -1;
     }
-    pt_dir_cached_invalidate(dirp, dirfd(dirp));
-    atomic_fetch_add_explicit(&s_dir_close_gen, 1ULL, memory_order_acq_rel);
+    int dfd = dirfd(dirp);
+    pt_dir_cached_invalidate(dirp, dfd);
+    if (dfd >= 0) {
+        pt_fs_notify_dir_fd_changed(dfd);
+    } else {
+        atomic_fetch_add_explicit(&s_dir_close_gen, 1ULL, memory_order_acq_rel);
+    }
     return closedir(dirp);
 }
 
@@ -1419,6 +1469,10 @@ static ssize_t pt_fs_getdirentries_common(int fd,
                                           off_t *position,
                                           long *basep,
                                           const void *caller) {
+    if (is_64 && &pt_orig_getdirentries64 == NULL) {
+        errno = ENOSYS;
+        return -1;
+    }
     int cap_bytes = (bufsize > (size_t)INT_MAX) ? INT_MAX : (int)bufsize;
     BOOL is_sys = pt_is_effective_system_or_playtools_caller(caller);
     if (!is_sys && pt_is_hidden_fd(fd)) {

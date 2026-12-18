@@ -10,6 +10,9 @@ import ObjectiveC
 import Security
 import Synchronization
 
+@_silgen_name("pt_infer_host_apple_gpu_family")
+private func pt_infer_host_apple_gpu_family() -> Int32
+
 /// Thread-safe unfair lock wrapper backed by `Synchronization.Mutex`.
 public final class PTUnfairLock: Sendable {
     private let mutex = Mutex<Void>(())
@@ -106,7 +109,8 @@ public final class PTUnfairLock: Sendable {
     init(
         settingsURL: URL,
         bundleIdentifier: String = "",
-        keymappingStateURL: URL? = nil
+        keymappingStateURL: URL? = nil,
+        hostAppleGPUFamilyOverride: Int32? = nil
     ) {
         self.bundleIdentifier = bundleIdentifier
         self.settingsUrl = settingsURL
@@ -159,9 +163,14 @@ public final class PTUnfairLock: Sendable {
         self.sensitivity = decoded.sensitivity / 100
         self._windowSizeHeight = CGFloat(decoded.windowHeight)
         self._windowSizeWidth = CGFloat(decoded.windowWidth)
+        let effectiveBypass = !PTSafeMode.isActive && (decoded.strictEmulationMode || decoded.bypass)
+        let hostGPUFamily: Int32 = effectiveBypass
+            ? (hostAppleGPUFamilyOverride ?? pt_infer_host_apple_gpu_family())
+            : 0
         self.coercedDeviceModel = PTWindowGeometryMath.StrictDeviceDisplaySpec.effectiveModel(
             for: baseDeviceModel,
-            normalizedReportedIOSVersion: normalizedIOSVersion
+            normalizedReportedIOSVersion: normalizedIOSVersion,
+            hostAppleGPUFamily: hostGPUFamily > 0 ? hostGPUFamily : nil
         )
         self.playChain = decoded.playChain
         self.noKMOnInput = decoded.noKMOnInput
@@ -505,6 +514,8 @@ public enum PTPlayChainPersistentRef {
         0x95: kSecClassIdentity as String
     ]
 
+    private static let synthIdentityBit: Int64 = 1 << 62
+
     private static func decodeIOSRowID(from data: Data) -> Int64? {
         guard data.count == iosBinaryLength else { return nil }
         let base = data.startIndex
@@ -514,6 +525,28 @@ public enum PTPlayChainPersistentRef {
         }
         let rowID = Int64(littleEndian: rawLE)
         return rowID > 0 ? rowID : nil
+    }
+
+    public static func encodeSynthesizedIdentity(certRowID: Int64, keyRowID: Int64) -> Data {
+        let maskedCert = (certRowID > 0 ? certRowID : 1) & 0x7FFF_FFFF
+        let maskedKey = (keyRowID > 0 ? keyRowID : 1) & 0x7FFF_FFFF
+        let packed = synthIdentityBit | (maskedCert << 31) | maskedKey
+        return encode(tableName: kSecClassIdentity as String, rowID: packed)
+    }
+
+    public static func decodeSynthesizedIdentityRowIDs(from data: Data) -> (certRowID: Int64, keyRowID: Int64)? {
+        guard data.count == iosBinaryLength else { return nil }
+        let base = data.startIndex
+        guard let prefix = String(bytes: data[base..<(base + 4)], encoding: .ascii),
+              prefix == (kSecClassIdentity as String),
+              let rawRowID = decodeIOSRowID(from: data),
+              (rawRowID & synthIdentityBit) != 0 else {
+            return nil
+        }
+        let certRowID = (rawRowID >> 31) & 0x7FFF_FFFF
+        let keyRowID = rawRowID & 0x7FFF_FFFF
+        guard certRowID > 0, keyRowID > 0 else { return nil }
+        return (certRowID, keyRowID)
     }
 
     public static func encode(tableName: String, rowID: Int64 = 1) -> Data {
@@ -663,6 +696,17 @@ public enum PTPlayChainAccessGroupPolicy {
         return ordered
     }
 
+    public static func defaultAccessGroup(fromAllowedPatterns allowedPatterns: [String]) -> String? {
+        for rawPattern in allowedPatterns {
+            let trimmed = rawPattern.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, !trimmed.hasSuffix(".*"), !trimmed.contains("*") else {
+                continue
+            }
+            return trimmed
+        }
+        return nil
+    }
+
     public static func validate(
         requestedGroup: Any?,
         allowedPatterns: [String],
@@ -753,6 +797,10 @@ public enum PTPlayChainMutationFilterPolicy {
             teamID: teamID,
             bundleID: bundleID
         )
+    }
+
+    @objc public static func defaultAccessGroup(fromAllowedPatterns allowedPatterns: [String]) -> String? {
+        PTPlayChainAccessGroupPolicy.defaultAccessGroup(fromAllowedPatterns: allowedPatterns)
     }
 
     @objc public static func validateAccessGroup(
