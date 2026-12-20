@@ -1299,12 +1299,135 @@ public class Shell {
         }
     }
 
+    private static func isMachOBinary(at fileURL: URL) -> Bool {
+        let fd = Darwin.open(fileURL.path, O_RDONLY | O_CLOEXEC)
+        guard fd >= 0 else { return false }
+        defer { _ = Darwin.close(fd) }
+        var magic: UInt32 = 0
+        let n = withUnsafeMutableBytes(of: &magic) { raw -> Int in
+            guard let base = raw.baseAddress else { return -1 }
+            return Darwin.read(fd, base, MemoryLayout<UInt32>.size)
+        }
+        guard n == MemoryLayout<UInt32>.size else { return false }
+        switch magic {
+        case MH_MAGIC, MH_CIGAM, MH_MAGIC_64, MH_CIGAM_64,
+             FAT_MAGIC, FAT_CIGAM, FAT_MAGIC_64, FAT_CIGAM_64:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func frameworkExecutableName(in frameworkURL: URL) -> String {
+        let infoCandidates = [
+            frameworkURL.appendingPathComponent("Info.plist"),
+            frameworkURL.appendingPathComponent("Resources/Info.plist"),
+            frameworkURL.appendingPathComponent("Versions/Current/Resources/Info.plist")
+        ]
+        for plistURL in infoCandidates {
+            guard let data = try? Data(contentsOf: plistURL),
+                  let dict = try? PropertyListSerialization.propertyList(
+                      from: data, options: [], format: nil
+                  ) as? [String: Any],
+                  let execName = (dict["CFBundleExecutable"] as? String)?
+                      .trimmingCharacters(in: .whitespacesAndNewlines),
+                  !execName.isEmpty else {
+                continue
+            }
+            return execName
+        }
+        return frameworkURL.deletingPathExtension().lastPathComponent
+    }
+
+    private static func resolvedFrameworkMachOExecutable(for frameworkURL: URL) -> URL? {
+        let execName = frameworkExecutableName(in: frameworkURL)
+        let candidates = [
+            frameworkURL.appendingPathComponent(execName),
+            frameworkURL.appendingPathComponent("Versions/Current").appendingPathComponent(execName)
+        ]
+        let fm = FileManager.default
+        for candidate in candidates {
+            let resolved = candidate.resolvingSymlinksInPath()
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: resolved.path, isDirectory: &isDir),
+               !isDir.boolValue,
+               isMachOBinary(at: resolved) {
+                return candidate
+            }
+        }
+        return nil
+    }
+
+    private static func collectNestedFrameworksAndDylibs(
+        in bundleURL: URL
+    ) -> (verifyTargets: [URL], signTargets: [URL]) {
+        let fm = FileManager.default
+        var bundleIsDir: ObjCBool = false
+        guard fm.fileExists(atPath: bundleURL.path, isDirectory: &bundleIsDir), bundleIsDir.boolValue else {
+            return ([], [])
+        }
+        // Only walk Frameworks (exclude PlugIns/*.appex, Extensions/*.appex, AppClips, XPCServices,
+        // which are unexecuted standalone iOS extensions not re-signed by `codesign --deep` on flat bundles).
+        let nestedRoots = ["Frameworks", "Contents/Frameworks"]
+        let skippedDirs: Set<String> = ["Resources", "_CodeSignature", "Headers", "PrivateHeaders", "Modules"]
+        var verifyTargets: [URL] = []
+        var signTargets: [URL] = []
+
+        for relRoot in nestedRoots {
+            let rootURL = bundleURL.appendingPathComponent(relRoot, isDirectory: true)
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: rootURL.path, isDirectory: &isDir), isDir.boolValue else {
+                continue
+            }
+            guard let enumerator = fm.enumerator(
+                at: rootURL,
+                includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+                options: [.skipsHiddenFiles]
+            ) else {
+                continue
+            }
+            while let item = enumerator.nextObject() as? URL {
+                let values = try? item.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+                if values?.isSymbolicLink == true {
+                    if values?.isDirectory == true { enumerator.skipDescendants() }
+                    continue
+                }
+                let name = item.lastPathComponent
+                if skippedDirs.contains(name) {
+                    enumerator.skipDescendants()
+                    continue
+                }
+                let ext = item.pathExtension.lowercased()
+                if ext == "framework" {
+                    if values?.isDirectory == true,
+                       let execURL = resolvedFrameworkMachOExecutable(for: item) {
+                        verifyTargets.append(item)
+                        signTargets.append(execURL)
+                    } else {
+                        enumerator.skipDescendants()
+                    }
+                } else if ext == "dylib" || ext == "so",
+                          values?.isDirectory != true,
+                          isMachOBinary(at: item) {
+                    verifyTargets.append(item)
+                    signTargets.append(item)
+                }
+            }
+        }
+        return (verifyTargets, signTargets)
+    }
+
     public static func signAppWith(_ exec: URL, entitlements: URL, deep: Bool = false) throws {
+        let bundleURL = exec.deletingLastPathComponent()
         if deep {
+            let nestedTargets = collectNestedFrameworksAndDylibs(in: bundleURL).signTargets
+            if !nestedTargets.isEmpty {
+                try signMachosBatch(nestedTargets)
+            }
             try run(
                 "/usr/bin/codesign",
                 "-fs-",
-                exec.deletingLastPathComponent().path,
+                bundleURL.path,
                 "--deep",
                 "--entitlements",
                 entitlements.path
@@ -1313,7 +1436,7 @@ public class Shell {
             try run(
                 "/usr/bin/codesign",
                 "-fs-",
-                exec.deletingLastPathComponent().path,
+                bundleURL.path,
                 "--entitlements",
                 entitlements.path
             )
@@ -1321,11 +1444,16 @@ public class Shell {
     }
 
     public static func signApp(_ exec: URL, deep: Bool = false) throws {
+        let bundleURL = exec.deletingLastPathComponent()
         if deep {
+            let nestedTargets = collectNestedFrameworksAndDylibs(in: bundleURL).signTargets
+            if !nestedTargets.isEmpty {
+                try signMachosBatch(nestedTargets)
+            }
             try run(
                 "/usr/bin/codesign",
                 "-fs-",
-                exec.deletingLastPathComponent().path,
+                bundleURL.path,
                 "--deep",
                 "--preserve-metadata=entitlements"
             )
@@ -1333,7 +1461,7 @@ public class Shell {
             try run(
                 "/usr/bin/codesign",
                 "-fs-",
-                exec.deletingLastPathComponent().path,
+                bundleURL.path,
                 "--preserve-metadata=entitlements"
             )
         }
@@ -1373,41 +1501,8 @@ public class Shell {
         guard !validateResources else {
             return
         }
-        let nestedRoots = [
-            "Frameworks", "PlugIns", "Extensions", "AppClips", "XPCServices",
-            "Contents/Frameworks", "Contents/PlugIns", "Contents/Extensions",
-            "Contents/AppClips", "Contents/XPCServices"
-        ]
-        let nestedCodeExts: Set<String> = ["framework", "appex", "xpc", "dylib", "so"]
-        let fm = FileManager.default
-        for relRoot in nestedRoots {
-            let rootURL = bundleURL.appendingPathComponent(relRoot, isDirectory: true)
-            var isDir: ObjCBool = false
-            guard fm.fileExists(atPath: rootURL.path, isDirectory: &isDir), isDir.boolValue else {
-                continue
-            }
-            guard let enumerator = fm.enumerator(
-                at: rootURL,
-                includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
-                options: [.skipsHiddenFiles]
-            ) else {
-                continue
-            }
-            while let item = enumerator.nextObject() as? URL {
-                let values = try? item.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-                if values?.isSymbolicLink == true {
-                    if values?.isDirectory == true { enumerator.skipDescendants() }
-                    continue
-                }
-                let name = item.lastPathComponent
-                if name == "Resources" || name == "_CodeSignature" {
-                    enumerator.skipDescendants()
-                    continue
-                }
-                if nestedCodeExts.contains(item.pathExtension.lowercased()) {
-                    try validateSingleStaticCode(at: item, flags: flags)
-                }
-            }
+        for target in collectNestedFrameworksAndDylibs(in: bundleURL).verifyTargets {
+            try validateSingleStaticCode(at: target, flags: flags)
         }
     }
 

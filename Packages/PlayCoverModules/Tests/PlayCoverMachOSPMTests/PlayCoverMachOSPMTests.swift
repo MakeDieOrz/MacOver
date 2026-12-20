@@ -1965,6 +1965,107 @@ struct PlayCoverMachOSPMTests {
     }
 
     @Test
+    func verifyAppSignatureIgnoresBrokenAppexAndStaticFrameworksWhileCatchingAndRepairingMachOFrameworks() throws {
+        let fm = FileManager.default
+        let tmpDir = fm.temporaryDirectory.appendingPathComponent("VerifyAppexStatic-\(UUID().uuidString)")
+        try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmpDir) }
+
+        let appURL = tmpDir.appendingPathComponent("Sample.app", isDirectory: true)
+        let fwRoot = appURL.appendingPathComponent("Frameworks", isDirectory: true)
+        let realFWDir = fwRoot.appendingPathComponent("RealFW.framework", isDirectory: true)
+        let staticFWDir = realFWDir
+            .appendingPathComponent("Frameworks/StaticVendor.framework", isDirectory: true)
+        let staticVersionsA = staticFWDir.appendingPathComponent("Versions/A", isDirectory: true)
+        let plugInsDir = appURL.appendingPathComponent("PlugIns", isDirectory: true)
+        let appexDir = plugInsDir.appendingPathComponent("BrokenWidget.appex", isDirectory: true)
+        for dir in [fwRoot, realFWDir, staticVersionsA, appexDir] {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
+
+        func writePlist(_ dict: [String: Any], to url: URL) throws {
+            let data = try PropertyListSerialization.data(fromPropertyList: dict, format: .xml, options: 0)
+            try data.write(to: url)
+        }
+
+        try writePlist([
+            "CFBundleIdentifier": "com.example.sample",
+            "CFBundleName": "Sample",
+            "CFBundleExecutable": "Sample",
+            "CFBundlePackageType": "APPL",
+            "CFBundleVersion": "1"
+        ], to: appURL.appendingPathComponent("Info.plist"))
+        try writePlist([
+            "CFBundleIdentifier": "com.example.realfw",
+            "CFBundleName": "RealFW",
+            "CFBundleExecutable": "RealFW",
+            "CFBundlePackageType": "FMWK",
+            "CFBundleVersion": "1"
+        ], to: realFWDir.appendingPathComponent("Info.plist"))
+        try writePlist([
+            "CFBundleIdentifier": "com.example.brokenwidget",
+            "CFBundleName": "BrokenWidget",
+            "CFBundleExecutable": "BrokenWidget",
+            "CFBundlePackageType": "XPC!",
+            "CFBundleVersion": "1"
+        ], to: appexDir.appendingPathComponent("Info.plist"))
+
+        let mainSrc = tmpDir.appendingPathComponent("main.c")
+        let libSrc = tmpDir.appendingPathComponent("lib.c")
+        try "int main(void) { return 0; }\n".write(to: mainSrc, atomically: true, encoding: .utf8)
+        try "int fw_helper(void) { return 42; }\n".write(to: libSrc, atomically: true, encoding: .utf8)
+
+        let mainExe = appURL.appendingPathComponent("Sample")
+        let realDylib = fwRoot.appendingPathComponent("libreal.dylib")
+        let realFWExe = realFWDir.appendingPathComponent("RealFW")
+        let appexExe = appexDir.appendingPathComponent("BrokenWidget")
+
+        let compileJobs: [(URL, URL, [String])] = [
+            (mainSrc, mainExe, ["-arch", "arm64"]),
+            (libSrc, realDylib, ["-arch", "arm64", "-dynamiclib"]),
+            (libSrc, realFWExe, ["-arch", "arm64", "-dynamiclib"]),
+            (mainSrc, appexExe, ["-arch", "arm64"])
+        ]
+        for (src, out, flags) in compileJobs {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/usr/bin/clang")
+            proc.arguments = flags + [src.path, "-o", out.path]
+            try proc.run()
+            proc.waitUntilExit()
+            #expect(proc.terminationStatus == 0)
+        }
+
+        // Static archive framework mimicking opencv2.framework (broken text placeholder + `!<arch>\n`).
+        try Data("Versions/Current/StaticVendor".utf8).write(to: staticFWDir.appendingPathComponent("StaticVendor"))
+        try Data("!<arch>\n".utf8).write(to: staticVersionsA.appendingPathComponent("StaticVendor"))
+
+        try Shell.run("/usr/bin/codesign", "-fs-", realDylib.path)
+        try Shell.run("/usr/bin/codesign", "-fs-", realFWDir.path)
+        try Shell.run("/usr/bin/codesign", "-fs-", appexDir.path)
+        try Shell.run("/usr/bin/codesign", "-fs-", appURL.path)
+
+        // Tamper with PlugIns/BrokenWidget.appex so it fails strict codesign verification (-67061).
+        var appexBytes = try Data(contentsOf: appexExe)
+        appexBytes[appexBytes.count - 120] ^= 0xFF
+        try appexBytes.write(to: appexExe)
+
+        // Broken .appex and static archive framework must NOT fail verifyAppSignature(..., validateResources: false).
+        try Shell.verifyAppSignature(appURL, validateResources: false)
+
+        // Tampering with a real Mach-O framework MUST still be detected.
+        var fwBytes = try Data(contentsOf: realFWExe)
+        fwBytes[fwBytes.count - 120] ^= 0xFF
+        try fwBytes.write(to: realFWExe)
+        #expect(throws: (any Error).self) {
+            try Shell.verifyAppSignature(appURL, validateResources: false)
+        }
+
+        // `Shell.signApp(..., deep: true)` must repair the nested Mach-O framework on a flat iOS bundle.
+        try Shell.signApp(mainExe, deep: true)
+        try Shell.verifyAppSignature(appURL, validateResources: false)
+    }
+
+    @Test
     func postAuditInlineSyscallPatcherAdjacentSitesRevertWithoutPatchedHash() throws {
         let fm = FileManager.default
         let tmpDir = fm.temporaryDirectory.appendingPathComponent("PostAuditSVC-\(UUID().uuidString)")
