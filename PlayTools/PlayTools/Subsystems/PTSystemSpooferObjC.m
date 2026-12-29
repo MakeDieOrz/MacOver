@@ -19,6 +19,7 @@
 @end
 
 static BOOL ps_should_suppress_notification_for_app(NSNotification *note);
+static BOOL ps_is_non_application_bridged_window(UIWindow *win);
 static os_unfair_lock s_ps_notif_proxy_lock = OS_UNFAIR_LOCK_INIT;
 static const char kPSNotifProxyAssocKey = 0;
 
@@ -325,6 +326,13 @@ static UITraitCollection *ps_sanitized_environment_trait_collection(UITraitColle
             BOOL isPlusMax = (ns > 0.0 && nw > 0.0 && (nw / ns) >= 414.0);
             envH = isPlusMax ? UIUserInterfaceSizeClassRegular : UIUserInterfaceSizeClassCompact;
             envV = UIUserInterfaceSizeClassCompact;
+        }
+    } else {
+        if (orig.horizontalSizeClass != UIUserInterfaceSizeClassUnspecified) {
+            envH = orig.horizontalSizeClass;
+        }
+        if (orig.verticalSizeClass != UIUserInterfaceSizeClassUnspecified) {
+            envV = orig.verticalSizeClass;
         }
     }
 
@@ -711,6 +719,7 @@ static void ps_compute_spoofed_safe_area_and_status_bar(UIWindow *optWindow,
     UIWindow *win = (UIWindow *)self;
     if (ps_is_app_bypass_caller(__builtin_return_address(0)) &&
         !ps_is_internal_playtools_window(win) &&
+        !ps_is_non_application_bridged_window(win) &&
         win.bounds.size.width >= 200.0 && win.bounds.size.height >= 200.0) {
         UIEdgeInsets insets = UIEdgeInsetsZero;
         ps_compute_spoofed_safe_area_and_status_bar(win, &insets, NULL, NULL);
@@ -722,6 +731,7 @@ static void ps_compute_spoofed_safe_area_and_status_bar(UIWindow *optWindow,
 static UIEdgeInsets ps_spoofed_view_safe_area_insets(UIView *view, UIEdgeInsets orig) {
     UIWindow *win = view.window;
     if (win == nil || ps_is_internal_playtools_window(win) ||
+        ps_is_non_application_bridged_window(win) ||
         win.bounds.size.width < 200.0 || win.bounds.size.height < 200.0) {
         return orig;
     }
@@ -786,6 +796,7 @@ static UIEdgeInsets ps_spoofed_view_safe_area_insets(UIView *view, UIEdgeInsets 
         if ([owning isKindOfClass:[UIWindow class]]) {
             UIWindow *win = (UIWindow *)owning;
             if (!ps_is_internal_playtools_window(win) &&
+                !ps_is_non_application_bridged_window(win) &&
                 win.bounds.size.width >= 200.0 && win.bounds.size.height >= 200.0) {
                 ps_compute_spoofed_safe_area_and_status_bar(win, &finalInsets, NULL, NULL);
             }
@@ -2733,6 +2744,19 @@ static BOOL ps_should_disable_builtin_mouse_events(void) {
     return (![PTSafeMode isActive] && [[PlaySettings shared] disableBuiltinMouse]);
 }
 
+static _Thread_local int s_ps_bridged_popover_orient_depth = 0;
+
+static BOOL ps_is_status_bar_orientation_notification_name(NSNotificationName name) {
+    if (![name isKindOfClass:[NSString class]] || name.length == 0) {
+        return NO;
+    }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    return ([name isEqualToString:UIApplicationWillChangeStatusBarOrientationNotification] ||
+            [name isEqualToString:UIApplicationDidChangeStatusBarOrientationNotification]);
+#pragma clang diagnostic pop
+}
+
 static BOOL ps_is_bridged_scene_notification_name(NSNotificationName name) {
     if (![name isKindOfClass:[NSString class]] || name.length == 0) {
         return NO;
@@ -2782,11 +2806,28 @@ static BOOL ps_is_non_application_bridged_scene(id obj) {
     return NO;
 }
 
+static BOOL ps_is_non_application_bridged_window(UIWindow *win) {
+    if (win == nil) {
+        return NO;
+    }
+    if (ps_is_non_application_bridged_scene(win.windowScene)) {
+        return YES;
+    }
+    const char *cname = class_getName(object_getClass(win));
+    if (cname != NULL &&
+        (strstr(cname, "BridgedPresentation") != NULL ||
+         strstr(cname, "PopoverWindow") != NULL)) {
+        return YES;
+    }
+    return NO;
+}
+
 static BOOL ps_is_filtered_notification_name(NSNotificationName name) {
     if (name == nil) {
         return YES;
     }
-    if (ps_is_bridged_scene_notification_name(name)) {
+    if (ps_is_bridged_scene_notification_name(name) ||
+        ps_is_status_bar_orientation_notification_name(name)) {
         return ![PTSafeMode isActive];
     }
     if (ps_is_hidden_gc_mouse_notification_name(name)) {
@@ -2831,6 +2872,11 @@ static BOOL ps_should_suppress_notification_for_app(NSNotification *note) {
     if (![PTSafeMode isActive] &&
         ps_is_bridged_scene_notification_name(name) &&
         ps_is_non_application_bridged_scene(note.object)) {
+        return YES;
+    }
+    if (![PTSafeMode isActive] &&
+        ps_is_status_bar_orientation_notification_name(name) &&
+        s_ps_bridged_popover_orient_depth > 0) {
         return YES;
     }
     BOOL bypass = pt_is_bypass_enabled();
@@ -2965,6 +3011,7 @@ static BOOL ps_should_filter_nc_observer(NSNotificationName name, id obj, const 
     BOOL filterBridgedScene = (![PTSafeMode isActive] &&
                                (name == nil ||
                                 ps_is_bridged_scene_notification_name(name) ||
+                                ps_is_status_bar_orientation_notification_name(name) ||
                                 ps_is_non_application_bridged_scene(obj)));
     return ((bypass || ps_should_disable_builtin_mouse_events() || filterBridgedScene) &&
             !ps_is_effective_system_or_playtools_caller(caller) &&
@@ -2979,6 +3026,18 @@ static BOOL ps_should_filter_nc_observer(NSNotificationName name, id obj, const 
                                   usingBlock:(void (^)(NSNotification * _Nonnull))block {
     if (block != nil && ps_should_filter_nc_observer(name, obj, __builtin_return_address(0))) {
         void (^origBlock)(NSNotification * _Nonnull) = [block copy];
+        if (queue != nil && ![PTSafeMode isActive] &&
+            (name == nil || ps_is_status_bar_orientation_notification_name(name))) {
+            void (^wrappedAsyncBlock)(NSNotification * _Nonnull) = ^(NSNotification * _Nonnull note) {
+                if (ps_should_suppress_notification_for_app(note)) {
+                    return;
+                }
+                [queue addOperationWithBlock:^{
+                    origBlock(note);
+                }];
+            };
+            return [self pm_ps_nc_addObserverForName:name object:obj queue:nil usingBlock:wrappedAsyncBlock];
+        }
         void (^wrappedBlock)(NSNotification * _Nonnull) = ^(NSNotification * _Nonnull note) {
             if (ps_should_suppress_notification_for_app(note)) {
                 return;
@@ -3152,6 +3211,67 @@ PS_DEF_BYPASS_GETTER(BOOL, pm_ps_app_supportsMultipleScenes, ps_is_iphone_device
     [self pm_ps_app_requestSceneSessionDestruction:sceneSession
                                            options:options
                                       errorHandler:errorHandler];
+}
+
+- (id) pm_ps_popoverHostMac_createPopoverWithConfiguration:(id)config {
+    if (![PTSafeMode isActive]) {
+        s_ps_bridged_popover_orient_depth++;
+        @try {
+            return [self pm_ps_popoverHostMac_createPopoverWithConfiguration:config];
+        } @finally {
+            s_ps_bridged_popover_orient_depth--;
+        }
+    }
+    return [self pm_ps_popoverHostMac_createPopoverWithConfiguration:config];
+}
+
+- (void) pm_ps_window_rotateToOrientation:(NSInteger)orientation
+                          updateStatusBar:(BOOL)updateStatusBar
+                                 duration:(double)duration
+                            skipCallbacks:(BOOL)skipCallbacks {
+    if (![PTSafeMode isActive] &&
+        [self isKindOfClass:[UIWindow class]] &&
+        ps_is_non_application_bridged_window((UIWindow *)self)) {
+        s_ps_bridged_popover_orient_depth++;
+        @try {
+            [self pm_ps_window_rotateToOrientation:orientation
+                                   updateStatusBar:updateStatusBar
+                                          duration:duration
+                                     skipCallbacks:skipCallbacks];
+        } @finally {
+            s_ps_bridged_popover_orient_depth--;
+        }
+        return;
+    }
+    [self pm_ps_window_rotateToOrientation:orientation
+                           updateStatusBar:updateStatusBar
+                                  duration:duration
+                             skipCallbacks:skipCallbacks];
+}
+
+- (void) pm_ps_app_setStatusBarOrientation:(UIInterfaceOrientation)toOrientation
+                           fromOrientation:(UIInterfaceOrientation)fromOrientation
+                               windowScene:(id)windowScene
+                       animationParameters:(id)params
+                               updateBlock:(id)updateBlock {
+    if (![PTSafeMode isActive] && ps_is_non_application_bridged_scene(windowScene)) {
+        s_ps_bridged_popover_orient_depth++;
+        @try {
+            [self pm_ps_app_setStatusBarOrientation:toOrientation
+                                    fromOrientation:fromOrientation
+                                        windowScene:windowScene
+                                animationParameters:params
+                                        updateBlock:updateBlock];
+        } @finally {
+            s_ps_bridged_popover_orient_depth--;
+        }
+        return;
+    }
+    [self pm_ps_app_setStatusBarOrientation:toOrientation
+                            fromOrientation:fromOrientation
+                                windowScene:windowScene
+                        animationParameters:params
+                                updateBlock:updateBlock];
 }
 
 - (id) pm_ps_menuBuilder_menuForIdentifier:(NSString *)identifier {
@@ -3571,6 +3691,30 @@ void ps_install_bridged_scene_hooks(void) {
             if (class_getInstanceMethod(appCls, destroySceneSel) != NULL) {
                 ps_swizzle_instance_method(appCls, destroySceneSel,
                                            @selector(pm_ps_app_requestSceneSessionDestruction:options:errorHandler:));
+            }
+            SEL setStatusBarOrientSel = sel_registerName("setStatusBarOrientation:fromOrientation:windowScene:animationParameters:updateBlock:");
+            Method setSBOMethod = class_getInstanceMethod(appCls, setStatusBarOrientSel);
+            if (setSBOMethod != NULL && method_getNumberOfArguments(setSBOMethod) == 7) {
+                ps_swizzle_instance_method(appCls, setStatusBarOrientSel,
+                                           @selector(pm_ps_app_setStatusBarOrientation:fromOrientation:windowScene:animationParameters:updateBlock:));
+            }
+        }
+        Class popoverHostMacCls = objc_getClass("_UIPopoverHostManagerMac");
+        if (popoverHostMacCls != Nil) {
+            SEL createPopoverSel = sel_registerName("createPopoverWithConfiguration:");
+            Method createPopoverMethod = class_getInstanceMethod(popoverHostMacCls, createPopoverSel);
+            if (createPopoverMethod != NULL && method_getNumberOfArguments(createPopoverMethod) == 3) {
+                ps_swizzle_instance_method(popoverHostMacCls, createPopoverSel,
+                                           @selector(pm_ps_popoverHostMac_createPopoverWithConfiguration:));
+            }
+        }
+        Class winCls = objc_getClass("UIWindow");
+        if (winCls != Nil) {
+            SEL rotateSel = sel_registerName("_rotateWindowToOrientation:updateStatusBar:duration:skipCallbacks:");
+            Method rotateMethod = class_getInstanceMethod(winCls, rotateSel);
+            if (rotateMethod != NULL && method_getNumberOfArguments(rotateMethod) == 6) {
+                ps_swizzle_instance_method(winCls, rotateSel,
+                                           @selector(pm_ps_window_rotateToOrientation:updateStatusBar:duration:skipCallbacks:));
             }
         }
         ps_install_notification_center_hooks();
